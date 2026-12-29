@@ -35,12 +35,16 @@ interface Adapter {
 
 export interface BusinessUpsert {
   id: string;
+  source?: string;
+  sourceRecordId?: string;
+  sourceLicense?: string;
   name: string;
   category: string | null;
   tradeKey: string;
   city: string | null;
   region: string | null;
   country: string | null;
+  countryCode?: string | null;
   lat: number | null;
   lon: number | null;
   address: string | null;
@@ -129,12 +133,17 @@ export interface DbStats {
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS businesses (
     id TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'osm',
+    source_record_id TEXT,
+    source_license TEXT NOT NULL DEFAULT 'ODbL-1.0',
+    discovered_at TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     category TEXT,
     trade_key TEXT NOT NULL,
     city TEXT,
     region TEXT,
     country TEXT,
+    country_code TEXT,
     city_norm TEXT,
     region_norm TEXT,
     country_norm TEXT,
@@ -148,8 +157,13 @@ const SCHEMA = [
     email_source TEXT,
     email_validated_at TEXT,
     email_validation TEXT,
+    email_status TEXT NOT NULL DEFAULT 'unknown',
+    email_status_source TEXT,
+    email_confidence REAL,
     confidence TEXT,
     source_url TEXT NOT NULL,
+    website_status TEXT NOT NULL DEFAULT 'unverified',
+    website_confidence REAL,
     website_checked_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -180,33 +194,37 @@ const SCHEMA = [
     key TEXT PRIMARY KEY,
     value TEXT
   )`,
-  `CREATE TABLE IF NOT EXISTS seen_businesses (
-    user_key TEXT NOT NULL,
-    business_id TEXT NOT NULL,
-    email TEXT,
-    seen_at TEXT NOT NULL,
-    PRIMARY KEY (user_key, business_id)
+  `CREATE TABLE IF NOT EXISTS email_verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, business_id TEXT NOT NULL, email TEXT,
+    status TEXT NOT NULL, stage TEXT NOT NULL, evidence TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0, checked_at TEXT NOT NULL, retryable INTEGER NOT NULL DEFAULT 0
   )`,
-  `CREATE INDEX IF NOT EXISTS seen_businesses_user
-     ON seen_businesses(user_key, seen_at DESC)`,
-  `CREATE TABLE IF NOT EXISTS search_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_key TEXT NOT NULL,
-    created_at TEXT NOT NULL
+  `CREATE TABLE IF NOT EXISTS website_verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, business_id TEXT NOT NULL, status TEXT NOT NULL,
+    evidence TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 0, checked_at TEXT NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS search_events_user
-     ON search_events(user_key, created_at DESC)`,
-  `CREATE TABLE IF NOT EXISTS daily_contacts (
-    user_key TEXT NOT NULL,
-    day TEXT NOT NULL,
-    business_id TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (user_key, day, business_id)
+  `CREATE TABLE IF NOT EXISTS verification_jobs (
+    id TEXT PRIMARY KEY, status TEXT NOT NULL, cursor TEXT, total INTEGER NOT NULL DEFAULT 0,
+    processed INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+    concurrency INTEGER NOT NULL DEFAULT 4, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS daily_contacts_user
-     ON daily_contacts(user_key, day)`,
-  `CREATE INDEX IF NOT EXISTS daily_contacts_window
-     ON daily_contacts(user_key, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS campaigns (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
+    daily_limit INTEGER NOT NULL DEFAULT 25, country TEXT, city TEXT, industry TEXT,
+    starts_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS outreach_messages (
+    id TEXT PRIMARY KEY, campaign_id TEXT, business_id TEXT NOT NULL, email TEXT NOT NULL,
+    subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+    provider_id TEXT, scheduled_at TEXT, sent_at TEXT, error TEXT, created_at TEXT NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS outreach_business_once ON outreach_messages(business_id)`,
+  `CREATE TABLE IF NOT EXISTS suppression_list (
+    email TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS system_settings (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`,
 ];
 
 function nowIso(): string {
@@ -327,6 +345,21 @@ async function initSchema(): Promise<void> {
   if (!names.has("email_validation")) {
     await db().run("ALTER TABLE businesses ADD COLUMN email_validation TEXT");
   }
+  const additions: Array<[string, string]> = [
+    ["source", "TEXT NOT NULL DEFAULT 'osm'"],
+    ["source_record_id", "TEXT"],
+    ["country_code", "TEXT"],
+    ["source_license", "TEXT NOT NULL DEFAULT 'ODbL-1.0'"],
+    ["discovered_at", "TEXT NOT NULL DEFAULT ''"],
+    ["email_status", "TEXT NOT NULL DEFAULT 'unknown'"],
+    ["email_status_source", "TEXT"],
+    ["email_confidence", "REAL"],
+    ["website_status", "TEXT NOT NULL DEFAULT 'unverified'"],
+    ["website_confidence", "REAL"],
+  ];
+  for (const [name, type] of additions) {
+    if (!names.has(name)) await db().run(`ALTER TABLE businesses ADD COLUMN ${name} ${type}`);
+  }
 }
 
 /** Idempotent — safe to call on every request; the work happens once. */
@@ -344,6 +377,16 @@ export function dbTarget(): { kind: "local" | "remote"; label: string } {
   return { kind: db().kind, label: db().label };
 }
 
+export async function query<T>(sql: string, args: DbValue[] = []): Promise<T[]> {
+  await ensureDb();
+  return db().query<T>(sql, args);
+}
+
+export async function run(sql: string, args: DbValue[] = []): Promise<number> {
+  await ensureDb();
+  return db().run(sql, args);
+}
+
 export async function closeDb(): Promise<void> {
   if (!adapter) return;
   await adapter.close();
@@ -359,18 +402,24 @@ function toBusinessStatements(row: BusinessUpsert): Statement[] {
   const statements: Statement[] = [
     {
       sql: `INSERT INTO businesses (
-        id, name, category, trade_key, city, region, country,
+        id, source, source_record_id, source_license, discovered_at,
+        name, category, trade_key, city, region, country, country_code,
         city_norm, region_norm, country_norm, lat, lon, address, phone, website,
         email, email_is_role, email_source, confidence, source_url,
         website_checked_at, created_at, updated_at
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0,NULL,NULL,?,?,?,?)
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0,NULL,NULL,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET
+        source = excluded.source,
+        source_record_id = excluded.source_record_id,
+        source_license = excluded.source_license,
+        discovered_at = excluded.discovered_at,
         name = excluded.name,
         category = excluded.category,
         trade_key = excluded.trade_key,
         city = excluded.city,
         region = excluded.region,
         country = excluded.country,
+        country_code = excluded.country_code,
         city_norm = excluded.city_norm,
         region_norm = excluded.region_norm,
         country_norm = excluded.country_norm,
@@ -384,12 +433,17 @@ function toBusinessStatements(row: BusinessUpsert): Statement[] {
         updated_at = excluded.updated_at`,
       args: [
         row.id,
+        row.source ?? "osm",
+        row.sourceRecordId ?? row.id,
+        row.sourceLicense ?? (row.source === "overture" ? "CDLA-Permissive-2.0" : "ODbL-1.0"),
+        now,
         row.name,
         row.category,
         row.tradeKey,
         row.city,
         row.region,
         row.country,
+        row.countryCode ?? null,
         cityNorm,
         regionNorm,
         countryNorm,
@@ -457,37 +511,22 @@ function emailAssignment(
 }
 
 /**
- * Validate and upsert a batch of OSM/seed records. A record whose email fails
- * syntax/junk/DNS checks is kept without the email only when it has a phone
- * number; otherwise it is dropped.
+ * Upsert source records only. Network verification belongs to an explicit
+ * admin job and must never run as part of ingestion.
  */
 export async function upsertBusinesses(rows: BusinessUpsert[]): Promise<number> {
   if (rows.length === 0) return 0;
   await ensureDb();
 
-  const checked = (
-    await Promise.all(
-      rows.map(async (row) => {
-        if (!row.email || row.emailValidatedAt) return row;
-        const validation = await validateEmail(row.email);
-        if (!validation.valid) {
-          if (!row.phone) return null;
-          return { ...row, email: null, emailSource: null, emailIsRole: false };
-        }
-        return {
-          ...row,
-          emailValidatedAt: nowIso(),
-          emailValidation: validation.method,
-        };
-      }),
-    )
-  ).filter((row): row is BusinessUpsert => row !== null);
-
-  const statements = checked.flatMap(toBusinessStatements);
+  const statements = rows.flatMap((row) => toBusinessStatements({
+    ...row,
+    emailValidatedAt: null,
+    emailValidation: "pending",
+  }));
   for (let index = 0; index < statements.length; index += 500) {
     await db().batch(statements.slice(index, index + 500));
   }
-  return checked.length;
+  return rows.length;
 }
 
 /** Attach a validated email when no other business already owns that inbox. */
@@ -497,12 +536,10 @@ export async function assignEmail(
   meta: { source: StoredEmailSource; isRole: boolean; confidence: ConfidenceLevel },
 ): Promise<boolean> {
   await ensureDb();
-  const validation = await validateEmail(email);
-  if (!validation.valid) return false;
   const statement = emailAssignment(id, email, {
     ...meta,
     validatedAt: nowIso(),
-    validation: validation.method,
+    validation: "pending",
   });
   const changes = await db().run(statement.sql, statement.args);
   return changes > 0;
@@ -618,7 +655,7 @@ export async function searchBusinesses(options: SearchDbOptions): Promise<{
 export async function countWithEmail(): Promise<number> {
   await ensureDb();
   const rows = await db().query<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM businesses WHERE email IS NOT NULL AND email_validated_at IS NOT NULL",
+    "SELECT COUNT(*) AS n FROM businesses WHERE email IS NOT NULL AND TRIM(email) <> ''",
   );
   return Number(rows[0]?.n ?? 0);
 }

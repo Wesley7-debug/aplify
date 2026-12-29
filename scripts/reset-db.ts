@@ -1,89 +1,26 @@
-/**
- * Remove every seeded row from the active database.
- *
- *   npm run db:reset
- *
- * Clears both the local SQLite file and the configured Turso database. The
- * schema stays in place, so the next seed can start clean.
- */
-
 import { loadEnvFile } from "node:process";
 import { DatabaseSync } from "node:sqlite";
-import { createClient } from "@libsql/client/web";
+import { ensureDb, closeDb } from "../lib/db";
 
-try {
-  loadEnvFile(".env.local");
-} catch {
-  // Shell environment variables are also accepted.
+try { loadEnvFile(".env.local"); } catch { /* optional */ }
+
+async function main() {
+  // This command intentionally resets only the local SQLite file. It never
+  // touches a configured Turso database.
+  process.env.TURSO_DATABASE_URL = "";
+  process.env.APLIFY_DB_URL = "file:data/aplify.db";
+  const file = new DatabaseSync("data/aplify.db");
+  const tables = (file.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as Array<{name:string}>).map((r) => r.name);
+  file.exec("PRAGMA foreign_keys=OFF");
+  for (const table of tables) file.exec(`DROP TABLE IF EXISTS "${table.replaceAll('"', '""')}"`);
+  file.exec("VACUUM");
+  file.close();
+  await ensureDb();
+  await closeDb();
+  console.log(`Local SQLite reset and schema initialized (${tables.length} old tables removed).`);
 }
 
-const TABLES = [
-  "daily_contacts",
-  "seen_businesses",
-  "search_events",
-  "crawl_jobs",
-  "crawl_cursor",
-  "businesses",
-];
-
-function countLocal(db: DatabaseSync, table: string): number {
-  try {
-    const row = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number } | undefined;
-    return Number(row?.n ?? 0);
-  } catch {
-    return 0;
-  }
-}
-
-async function resetLocal(): Promise<void> {
-  const db = new DatabaseSync("data/aplify.db");
-  const before = Object.fromEntries(TABLES.map((table) => [table, countLocal(db, table)]));
-  for (const table of TABLES) {
-    try {
-      db.prepare(`DELETE FROM ${table}`).run();
-    } catch {
-      // Table may not exist in an older schema.
-    }
-  }
-  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-  db.exec("VACUUM");
-  console.log("Local SQLite cleared:", before);
-  db.close();
-}
-
-async function resetTurso(): Promise<void> {
-  const url = (process.env.TURSO_DATABASE_URL ?? "").trim();
-  const token = (process.env.TURSO_AUTH_TOKEN ?? "").trim();
-  if (!url || !token || url.startsWith("file:")) {
-    console.log("Turso not configured; skipped remote reset.");
-    return;
-  }
-
-  const client = createClient({ url, authToken: token });
-  const before: Record<string, number> = {};
-  for (const table of TABLES) {
-    const result = await client.execute(`SELECT COUNT(*) AS n FROM ${table}`).catch(() => null);
-    before[table] = Number(result?.rows[0]?.n ?? 0);
-  }
-  for (const table of TABLES) {
-    await client.execute(`DELETE FROM ${table}`).catch(() => null);
-  }
-  const after: Record<string, number> = {};
-  for (const table of TABLES) {
-    const result = await client.execute(`SELECT COUNT(*) AS n FROM ${table}`).catch(() => null);
-    after[table] = Number(result?.rows[0]?.n ?? 0);
-  }
-  console.log("Turso cleared:", { before, after });
-  client.close();
-}
-
-async function main(): Promise<void> {
-  await resetLocal();
-  await resetTurso();
-  console.log("Database is empty. Run a seed when the real no-website contact data is ready.");
-}
-
-main().catch((cause) => {
-  console.error("Reset failed:", cause instanceof Error ? cause.message : cause);
+main().catch((error) => {
+  console.error("Database reset failed:", error instanceof Error ? error.message : error);
   process.exitCode = 1;
 });

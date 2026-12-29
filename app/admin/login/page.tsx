@@ -48,7 +48,7 @@ export default function AdminLoginPage() {
         <h1 className="text-[19px] font-bold tracking-[-0.01em] text-ink">Admin sign in</h1>
         <p className="mt-1 text-[13px] leading-relaxed text-ink-muted">
           Enter the password from <code className="font-mono text-[12px]">ADMIN_PASSWORD</code> to
-          open the crawl dashboard.
+          open your private prospecting workspace.
         </p>
 
         <label className="mt-5 block text-[12px] font-medium text-ink-muted" htmlFor="password">

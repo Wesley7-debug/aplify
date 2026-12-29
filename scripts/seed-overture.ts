@@ -2,10 +2,10 @@
  * Seed real Nigerian businesses from the free, open Overture Maps places
  * dataset (CDLA-Permissive 2.0). No API key and no paid service are used.
  *
- *   npx tsx scripts/seed-overture.ts --target=3200
+ *   npx tsx scripts/seed-overture.ts --target=20000
  *
- * A row is kept only when it has a phone number or email and publishes no
- * website. Overture's `region` field is mostly empty for Nigeria, so each
+ * Businesses without a published website are prioritized, whether or not a
+ * contact is present yet. Overture's `region` field is mostly empty, so each
  * business is assigned to one of the 36 states + FCT using the openly licensed
  * geoBoundaries state polygons. Selection is balanced across every state.
  */
@@ -24,8 +24,7 @@ import { humanizeCategory, normalizeTradeKey } from "../lib/osm/tags";
 import { normalizeEmail } from "../lib/osm/email";
 import type { ConfidenceLevel } from "../lib/types";
 
-const RELEASE = "2026-09-23.1";
-const PLACES = `s3://overturemaps-us-west-2/release/${RELEASE}/theme=places/type=place/*.parquet`;
+const PLACES = "data/overture-[0-9]*.parquet";
 const STATE_BOUNDARIES_URL =
   "https://github.com/wmgeolab/geoBoundaries/raw/9469f09/releaseData/gbOpen/NGA/ADM1/geoBoundaries-NGA-ADM1_simplified.geojson";
 const STATE_BOUNDARIES_CACHE = "data/nigeria-states.geojson";
@@ -105,6 +104,8 @@ interface OvertureRow {
   emails: string[] | null;
   address: string | null;
   city: string | null;
+  region: string | null;
+  country: string;
   xmin: number;
   xmax: number;
   ymin: number;
@@ -161,7 +162,7 @@ function readTarget(): number {
     const value = Number(process.argv[index + 1]);
     if (Number.isFinite(value) && value > 0) return Math.round(value);
   }
-  return 3200;
+  return 20000;
 }
 
 function confidenceOf(value: number | null): ConfidenceLevel {
@@ -192,26 +193,28 @@ function tradeKeyOf(category: string | null): string {
   return TRADE_BY_CATEGORY[category] ?? normalizeTradeKey(category);
 }
 
-function toBusiness(row: OvertureRow, state: string): BusinessUpsert | null {
+function toBusiness(row: OvertureRow, region: string): BusinessUpsert | null {
   const name = row.name?.trim();
   if (!name) return null;
 
   const phone = firstPhone(row.phones);
   const email = firstEmail(row.emails);
-  if (!phone && !email) return null;
-
   const category = row.category ? humanizeCategory({}, row.category) : "Business";
   const lat = (row.ymin + row.ymax) / 2;
   const lon = (row.xmin + row.xmax) / 2;
 
   return {
     id: `overture/${row.id}`,
+    source: "overture",
+    sourceRecordId: row.id,
+    sourceLicense: "CDLA-Permissive-2.0",
     name,
     category,
     tradeKey: tradeKeyOf(row.category),
-    city: row.city?.trim() || state,
-    region: state,
-    country: "Nigeria",
+    city: row.city?.trim() || region,
+    region,
+    country: row.country === "NG" ? "Nigeria" : row.country === "US" ? "United States" : "United Kingdom",
+    countryCode: row.country,
     lat,
     lon,
     address: row.address?.trim() || null,
@@ -361,11 +364,13 @@ async function loadStates(): Promise<StateShape[]> {
 function candidateOf(row: OvertureRow, states: StateShape[]): Candidate | null {
   const lat = (row.ymin + row.ymax) / 2;
   const lon = (row.xmin + row.xmax) / 2;
-  const state = stateForPoint(lon, lat, states);
-  if (!state) return null;
-  const business = toBusiness(row, state);
+  const region = row.country === "NG"
+    ? stateForPoint(lon, lat, states)
+    : row.region?.trim() || row.city?.trim() || row.country;
+  if (!region) return null;
+  const business = toBusiness(row, region);
   if (!business) return null;
-  return { business, state, confidence: row.confidence ?? 0 };
+  return { business, state: `${row.country}:${region}`, confidence: row.confidence ?? 0 };
 }
 
 /**
@@ -398,11 +403,8 @@ async function main(): Promise<void> {
   const beforeEmails = await countWithEmail();
   const states = await loadStates();
 
-  console.log(`Querying Overture ${RELEASE} for Nigeria…`);
+  console.log("Querying the locally cached Overture snapshot for Nigeria, the United States and the United Kingdom…");
   const connection = await DuckDBConnection.create();
-  await connection.run("INSTALL httpfs; LOAD httpfs;");
-  await connection.run("SET s3_region = 'us-west-2';");
-  await connection.run("SET s3_use_ssl = true;");
 
   const excluded = NON_COMMERCIAL.map((category) => `'${category}'`).join(", ");
   const reader = await connection.runAndReadAll(
@@ -415,27 +417,34 @@ async function main(): Promise<void> {
          emails,
          addresses[1].freeform AS address,
          addresses[1].locality AS city,
+         addresses[1].region AS region,
+         addresses[1].country AS country,
          bbox.xmin AS xmin,
          bbox.xmax AS xmax,
          bbox.ymin AS ymin,
          bbox.ymax AS ymax,
          confidence,
          row_number() OVER (
-           PARTITION BY lower(names.primary),
+           PARTITION BY lower(names.primary), addresses[1].country,
+             addresses[1].locality, addresses[1].region,
              coalesce(phones[1], emails[1])
            ORDER BY confidence DESC
          ) AS rn
-       FROM read_parquet('${PLACES}')
-       WHERE bbox.xmin >= 2.6 AND bbox.xmax <= 14.7
-         AND bbox.ymin >= 4.2 AND bbox.ymax <= 13.9
-         AND addresses[1].country = 'NG'
+       FROM read_parquet('${PLACES}', union_by_name=true)
+       WHERE (
+           (addresses[1].country = 'NG' AND bbox.xmin >= 2.6 AND bbox.xmax <= 14.7
+            AND bbox.ymin >= 4.2 AND bbox.ymax <= 13.9)
+           OR (addresses[1].country = 'US' AND bbox.xmin >= -125 AND bbox.xmax <= -66
+               AND bbox.ymin >= 24 AND bbox.ymax <= 50)
+           OR (addresses[1].country = 'GB' AND bbox.xmin >= -8 AND bbox.xmax <= 2
+               AND bbox.ymin >= 49 AND bbox.ymax <= 61)
+         )
          AND names.primary IS NOT NULL
          AND basic_category IS NOT NULL
          AND basic_category NOT IN (${excluded})
          AND coalesce(len(websites), 0) = 0
-         AND (coalesce(len(phones), 0) > 0 OR coalesce(len(emails), 0) > 0)
      )
-     SELECT id, name, category, phones, emails, address, city,
+     SELECT id, name, category, phones, emails, address, city, region, country,
             xmin, xmax, ymin, ymax, confidence
      FROM candidates
      WHERE rn = 1
@@ -463,23 +472,13 @@ async function main(): Promise<void> {
     list.sort((left, right) => right.confidence - left.confidence);
   }
 
-  const expectedStates = states.map((state) => state.name);
-  const missing = expectedStates.filter((name) => !groups.has(name));
   const selected = selectBalanced(groups, target);
   const selectedCounts = new Map<string, number>();
   for (const candidate of selected) {
     selectedCounts.set(candidate.state, (selectedCounts.get(candidate.state) ?? 0) + 1);
   }
 
-  console.log(
-    `Assigned ${(rows.length - outsideBoundaries).toLocaleString()} candidates ` +
-      `to ${groups.size} of ${states.length} states ` +
-      `(${outsideBoundaries.toLocaleString()} outside boundaries).`,
-  );
-  if (missing.length > 0) {
-    console.log(`No candidates found for: ${missing.join(", ")}`);
-  }
-  console.log(`Selected ${selected.length.toLocaleString()} businesses across ${selectedCounts.size} states:`);
+  console.log(`Assigned ${selected.length.toLocaleString()} businesses across ${selectedCounts.size} regions (${outsideBoundaries.toLocaleString()} excluded).`);
   for (const name of [...selectedCounts.keys()].sort((left, right) => left.localeCompare(right))) {
     console.log(`  ${name}: ${selectedCounts.get(name)?.toLocaleString() ?? 0}`);
   }
@@ -500,10 +499,10 @@ async function main(): Promise<void> {
       `(+${(afterBusinesses - beforeBusinesses).toLocaleString()})`,
   );
   console.log(
-    `With validated email: ${beforeEmails.toLocaleString()} -> ${afterEmails.toLocaleString()} ` +
+    `Source emails (not verified): ${beforeEmails.toLocaleString()} -> ${afterEmails.toLocaleString()} ` +
       `(+${(afterEmails - beforeEmails).toLocaleString()})`,
   );
-  console.log("Next: npm run seed:turso");
+  console.log("Import complete; verification has not been run.");
 }
 
 main()
