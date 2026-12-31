@@ -2,8 +2,9 @@ import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { getSetting, setSetting } from "@/lib/db";
 import { ingestCandidates, type DiscoveredCandidate } from "@/lib/ingest";
-import { normalizeTradeKey } from "@/lib/osm/tags";
-import { TRADE_BY_CATEGORY, NON_COMMERCIAL_CATEGORIES } from "@/lib/discovery/categories";
+import { normalizeTradeKey, tradeKeyForAudience } from "@/lib/osm/tags";
+import { TRADE_BY_CATEGORY, NON_COMMERCIAL_CATEGORIES, categoriesForTrade } from "@/lib/discovery/categories";
+import { countryNameForCode } from "@/lib/discovery/catalog";
 
 /**
  * Optional daily Overture slice.
@@ -21,6 +22,17 @@ export interface OvertureDiscoveryOptions {
   deadline: number;
   maxRecords?: number;
   dataDir?: string;
+  /** Bulk filters. Omit for the rotating daily slice. */
+  countryCode?: string | null;
+  city?: string | null;
+  industry?: string | null;
+  /** Multi-value discovery filters used by the scheduled cycle. */
+  countryCodes?: string[] | null;
+  industries?: string[] | null;
+  /** When true, businesses with official websites are included for website/contact research. */
+  includeWebsites?: boolean;
+  /** Explicit pagination offset used by bulk jobs (kept out of the daily cursor setting). */
+  offset?: number;
   log?: (level: "info" | "warn" | "error", message: string, data?: Record<string, unknown>) => void;
 }
 
@@ -35,6 +47,7 @@ export interface OvertureDiscoverySummary {
   noWebsite: number;
   offset: number;
   nextOffset: number;
+  exhausted: boolean;
 }
 
 interface DuckDbConnection {
@@ -48,6 +61,7 @@ interface OvertureRow {
   category: string | null;
   phones: string[] | null;
   emails: string[] | null;
+  websites: string[] | null;
   address: string | null;
   city: string | null;
   region: string | null;
@@ -59,11 +73,15 @@ interface OvertureRow {
   confidence: number | null;
 }
 
-const COUNTRY_NAMES: Record<string, string> = {
-  NG: "Nigeria",
-  US: "United States",
-  GB: "United Kingdom",
-};
+function firstValidWebsite(websites: string[] | null): string | null {
+  for (const raw of websites ?? []) {
+    const value = raw.trim();
+    if (!value || /^mailto:/i.test(value)) continue;
+    if (/^https?:\/\//i.test(value)) return value.slice(0, 500);
+    if (/^www\./i.test(value) || /^[a-z0-9-]+(\.[a-z0-9-]+)+/i.test(value)) return `https://${value}`.slice(0, 500);
+  }
+  return null;
+}
 
 function firstValidEmail(emails: string[] | null): string | null {
   for (const raw of emails ?? []) {
@@ -85,17 +103,22 @@ function sqlPath(file: string): string {
   return `'${file.replace(/'/g, "''")}'`;
 }
 
+function sqlLiteral(value: string): string {
+  return `'${value.replace(/\u0000/g, "").replace(/'/g, "''")}'`;
+}
+
 function rowToCandidate(row: OvertureRow, jobId: string | null): DiscoveredCandidate | null {
   const name = row.name?.trim();
   if (!name) return null;
   const countryCode = (row.country || "").toUpperCase();
-  const country = COUNTRY_NAMES[countryCode] ?? countryCode;
+  const country = countryNameForCode(countryCode);
   const categoryKey = row.category?.trim() || null;
   const city = row.city?.trim() || row.region?.trim() || null;
   const region = row.region?.trim() || city;
   const lat = (Number(row.ymin) + Number(row.ymax)) / 2;
   const lon = (Number(row.xmin) + Number(row.xmax)) / 2;
   const email = firstValidEmail(row.emails);
+  const website = firstValidWebsite(row.websites);
   return {
     source: "overture",
     sourceRecordId: row.id,
@@ -112,7 +135,7 @@ function rowToCandidate(row: OvertureRow, jobId: string | null): DiscoveredCandi
     lon: Number.isFinite(lon) ? lon : null,
     address: row.address?.trim() || null,
     phone: firstPhone(row.phones),
-    website: null,
+    website,
     email,
     emailSource: email ? "overture" : null,
     discoveryJobId: jobId,
@@ -127,7 +150,7 @@ export async function listOvertureParquetFiles(dataDir = process.env.OVERTURE_DA
   try {
     const entries = await readdir(path.resolve(/*turbopackIgnore: true*/ dataDir));
     return entries
-      .filter((entry) => /^overture.*\.parquet$/i.test(entry))
+      .filter((entry) => /^overture-\d+\.parquet$/i.test(entry))
       .sort()
       .map((entry) => path.resolve(dataDir, entry));
   } catch {
@@ -139,7 +162,10 @@ export async function runDailyOvertureDiscovery(
   options: OvertureDiscoveryOptions,
 ): Promise<OvertureDiscoverySummary> {
   const files = await listOvertureParquetFiles(options.dataDir);
-  const offset = Math.max(0, Math.floor(Number(await getSetting("overture_offset", "0")) || 0));
+  const explicitOffset = typeof options.offset === "number" && Number.isFinite(options.offset)
+    ? Math.max(0, Math.floor(options.offset))
+    : null;
+  const offset = explicitOffset ?? Math.max(0, Math.floor(Number(await getSetting("overture_offset", "0")) || 0));
   const maxRecords = Math.max(1, Math.min(options.maxRecords ?? 150, candidateLimit()));
 
   const base: OvertureDiscoverySummary = {
@@ -152,6 +178,7 @@ export async function runDailyOvertureDiscovery(
     noWebsite: 0,
     offset,
     nextOffset: offset,
+    exhausted: false,
   };
   if (files.length === 0) {
     return { ...base, reason: "No local Overture parquet files found." };
@@ -169,6 +196,46 @@ export async function runDailyOvertureDiscovery(
 
     const excluded = NON_COMMERCIAL_CATEGORIES.map((category) => `'${category}'`).join(", ");
     const parquet = files.map(sqlPath).join(", ");
+    const filters: string[] = [
+      "names.primary IS NOT NULL",
+      `basic_category NOT IN (${excluded})`,
+    ];
+    if (!options.includeWebsites) filters.push("coalesce(len(websites), 0) = 0");
+    const countryCodeSet = new Set<string>();
+    if (options.countryCode?.trim()) countryCodeSet.add(options.countryCode.trim().toUpperCase());
+    for (const raw of options.countryCodes ?? []) {
+      const code = (raw ?? "").trim().toUpperCase();
+      if (code) countryCodeSet.add(code);
+    }
+    if (countryCodeSet.size > 0) {
+      for (const code of countryCodeSet) {
+        if (!/^[A-Z]{2}$/.test(code)) throw new Error("Unsupported country code.");
+      }
+      filters.push(`addresses[1].country IN (${[...countryCodeSet].map(sqlLiteral).join(", ")})`);
+    }
+    const city = (options.city ?? "").trim();
+    if (city) {
+      filters.push(`upper(coalesce(addresses[1].locality, '')) = upper(${sqlLiteral(city)})`);
+    }
+    const industrySet = new Set<string>();
+    if (options.industry?.trim()) industrySet.add(options.industry.trim());
+    for (const raw of options.industries ?? []) {
+      const value = (raw ?? "").trim();
+      if (value) industrySet.add(value);
+    }
+    if (industrySet.size > 0) {
+      const clauses: string[] = [];
+      for (const industry of industrySet) {
+        const tradeKey = tradeKeyForAudience(industry);
+        const categories = categoriesForTrade(tradeKey);
+        if (categories.length > 0) {
+          clauses.push(`basic_category IN (${categories.map(sqlLiteral).join(", ")})`);
+        } else {
+          clauses.push(`lower(coalesce(basic_category, '')) LIKE ${sqlLiteral(`%${industry.toLowerCase()}%`)}`);
+        }
+      }
+      filters.push(`(${clauses.join(" OR ")})`);
+    }
     const sql = `
       WITH candidates AS (
         SELECT
@@ -177,6 +244,7 @@ export async function runDailyOvertureDiscovery(
           basic_category AS category,
           phones,
           emails,
+          websites,
           addresses[1].freeform AS address,
           addresses[1].locality AS city,
           addresses[1].region AS region,
@@ -188,20 +256,11 @@ export async function runDailyOvertureDiscovery(
           confidence,
           row_number() OVER (PARTITION BY id ORDER BY confidence DESC) AS rn
         FROM read_parquet([${parquet}], union_by_name = true)
-        WHERE (
-            (addresses[1].country = 'NG' AND bbox.xmin >= 2.6 AND bbox.xmax <= 14.7
-             AND bbox.ymin >= 4.2 AND bbox.ymax <= 13.9)
-            OR (addresses[1].country = 'US' AND bbox.xmin >= -125 AND bbox.xmax <= -66
-                AND bbox.ymin >= 24 AND bbox.ymax <= 50)
-            OR (addresses[1].country = 'GB' AND bbox.xmin >= -8 AND bbox.xmax <= 2
-                AND bbox.ymin >= 49 AND bbox.ymax <= 61)
-          )
-          AND names.primary IS NOT NULL
+        WHERE addresses[1].country IS NOT NULL
           AND basic_category IS NOT NULL
-          AND basic_category NOT IN (${excluded})
-          AND coalesce(len(websites), 0) = 0
+          AND ${filters.join(" AND ")}
       )
-      SELECT id, name, category, phones, emails, address, city, region, country,
+      SELECT id, name, category, phones, emails, websites, address, city, region, country,
              xmin, xmax, ymin, ymax, confidence
       FROM candidates
       WHERE rn = 1
@@ -220,8 +279,11 @@ export async function runDailyOvertureDiscovery(
     if (candidates.length > 0) {
       ingest = await ingestCandidates(candidates);
     }
-    const nextOffset = rows.length < maxRecords ? 0 : offset + rows.length;
-    await setSetting("overture_offset", String(nextOffset));
+    const exhausted = rows.length < maxRecords;
+    const nextOffset = exhausted ? offset + rows.length : offset + rows.length;
+    if (explicitOffset === null) {
+      await setSetting("overture_offset", String(exhausted ? 0 : nextOffset));
+    }
 
     const summary: OvertureDiscoverySummary = {
       skipped: false,
@@ -233,6 +295,7 @@ export async function runDailyOvertureDiscovery(
       noWebsite: ingest.noWebsite,
       offset,
       nextOffset,
+      exhausted,
     };
     options.log?.("info", `Overture discovery fetched ${rows.length} record(s) from ${files.length} local parquet file(s)`, {
       ingested: ingest.businesses,

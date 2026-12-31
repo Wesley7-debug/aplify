@@ -24,6 +24,13 @@ import {
   syncGmailActivity,
 } from "@/lib/gmail";
 import { createUnsubscribeToken, unsubscribeUrl } from "@/lib/unsubscribe";
+import { matchAudience, tradeKeyForAudience, tradeKeyForFilters } from "@/lib/osm/tags";
+import { relatedTradeKeys } from "@/lib/osm/tags";
+import type { DbValue } from "@/lib/db";
+import { isSendingEnabled } from "@/lib/autonomy";
+import { isSendingBlockedByDeliverability } from "@/lib/deliverability";
+import { notify } from "@/lib/notifications";
+import { ensureLeadFreshForSend } from "@/lib/verification/reverify";
 
 export interface TemplateRow {
   id: string;
@@ -44,6 +51,127 @@ export interface CampaignRow {
   daily_limit: number | null;
   created_at: string;
   updated_at: string;
+  kind?: string;
+  target_country?: string | null;
+  target_city?: string | null;
+  target_industry?: string | null;
+  generation_day?: string | null;
+  generation_key?: string | null;
+  ai_provider?: string | null;
+  ai_model?: string | null;
+  generation_source?: string | null;
+  generation_warning?: string | null;
+  approved_at?: string | null;
+  approved_by?: string | null;
+  qualification_mode?: string | null;
+}
+
+export interface CampaignTargetLike {
+  kind?: string | null;
+  target_country?: string | null;
+  target_city?: string | null;
+  target_industry?: string | null;
+  qualification_mode?: string | null;
+}
+
+function campaignWebsiteClause(campaign: CampaignTargetLike): string {
+  return campaign.qualification_mode === "any_legitimate"
+    ? "AND l.website_status IN ('no_website', 'has_website')"
+    : "AND l.website_status = 'no_website'";
+}
+
+function campaignLeadFilter(campaign: CampaignTargetLike): { clauses: string; args: DbValue[] } {
+  if (campaign.kind !== "ai") return { clauses: "", args: [] };
+  const clauses: string[] = [];
+  const args: DbValue[] = [];
+  const country = (campaign.target_country ?? "").trim();
+  if (country) {
+    clauses.push("AND lower(coalesce(l.country, b.country, '')) = lower(?)");
+    args.push(country);
+  }
+  const city = (campaign.target_city ?? "").trim();
+  if (city) {
+    clauses.push("AND lower(coalesce(l.city, b.city, '')) = lower(?)");
+    args.push(city);
+  }
+  const industry = (campaign.target_industry ?? "").trim();
+  if (industry) {
+    const match = matchAudience(industry);
+    const keys = new Set<string>([tradeKeyForAudience(industry)]);
+    for (const related of relatedTradeKeys(match)) keys.add(related);
+    if (match.filters.length > 0) {
+      for (const filter of match.filters) keys.add(tradeKeyForFilters([filter]));
+    }
+    const keyList = [...keys].filter(Boolean);
+    if (keyList.length > 0) {
+      clauses.push(
+        `AND (coalesce(l.trade_key, b.trade_key, '') IN (${keyList.map(() => "?").join(", ")})
+          OR lower(coalesce(l.category, b.category, '')) LIKE lower(?))`,
+      );
+      args.push(...keyList, `%${industry}%`);
+    } else {
+      clauses.push("AND lower(coalesce(l.category, b.category, '')) LIKE lower(?)");
+      args.push(`%${industry}%`);
+    }
+  }
+  return { clauses: clauses.join("\n         "), args };
+}
+
+export async function findEligibleLeadsForCampaign(
+  campaign: CampaignTargetLike,
+  limit: number,
+  now = nowIso(),
+): Promise<EligibleLead[]> {
+  const filter = campaignLeadFilter(campaign);
+  const bounded = Math.max(1, Math.min(Math.floor(limit), 500));
+  return query<EligibleLead>(
+    `SELECT l.id AS lead_id, l.business_id, l.business_key, l.email, l.email_source,
+            COALESCE(NULLIF(l.business_name, ''), b.name, '') AS business_name,
+            COALESCE(l.category, b.category) AS category,
+            COALESCE(l.trade_key, b.trade_key) AS trade_key,
+            COALESCE(l.city, b.city) AS city,
+            COALESCE(l.region, b.region) AS region,
+            COALESCE(l.country, b.country) AS country,
+            COALESCE(l.source, b.source) AS source,
+            l.website, l.website_status, l.qualification_score
+     FROM leads l
+     LEFT JOIN businesses b ON b.id = l.business_id
+     WHERE l.status = 'active'
+       AND l.email_status = 'valid'
+       AND l.expires_at > ?
+       AND COALESCE(l.verification_expires_at, l.expires_at) > ?
+       ${campaignWebsiteClause(campaign)}
+       ${filter.clauses}
+       AND NOT EXISTS (SELECT 1 FROM suppressions s WHERE s.email = l.email)
+       AND NOT EXISTS (SELECT 1 FROM outreach_history h WHERE h.email = l.email OR h.business_key = l.business_key)
+       AND NOT EXISTS (SELECT 1 FROM outreach_messages m WHERE m.email = l.email OR m.business_key = l.business_key)
+     ORDER BY l.qualified_at ASC, l.id ASC
+     LIMIT ?`,
+    [now, now, ...filter.args, bounded],
+  );
+}
+
+export async function countEligibleLeadsForTarget(
+  campaign: CampaignTargetLike,
+  now = nowIso(),
+): Promise<number> {
+  const filter = campaignLeadFilter(campaign);
+  const rows = await query<{ n: number }>(
+    `SELECT COUNT(*) AS n
+     FROM leads l
+     LEFT JOIN businesses b ON b.id = l.business_id
+     WHERE l.status = 'active'
+       AND l.email_status = 'valid'
+       AND l.expires_at > ?
+       AND COALESCE(l.verification_expires_at, l.expires_at) > ?
+       ${campaignWebsiteClause(campaign)}
+       ${filter.clauses}
+       AND NOT EXISTS (SELECT 1 FROM suppressions s WHERE s.email = l.email)
+       AND NOT EXISTS (SELECT 1 FROM outreach_history h WHERE h.email = l.email OR h.business_key = l.business_key)
+       AND NOT EXISTS (SELECT 1 FROM outreach_messages m WHERE m.email = l.email OR m.business_key = l.business_key)`,
+    [now, now, ...filter.args],
+  );
+  return Number(rows[0]?.n ?? 0);
 }
 
 export interface EligibleLead {
@@ -59,6 +187,9 @@ export interface EligibleLead {
   region: string | null;
   country: string | null;
   source: string | null;
+  website?: string | null;
+  website_status?: string | null;
+  qualification_score?: number | null;
 }
 
 export function renderTemplate(template: string, vars: Record<string, string>): string {
@@ -95,7 +226,7 @@ export async function generateCampaignMessages(options: {
   const campaigns = await query<CampaignRow>(
     options.campaignId
       ? "SELECT * FROM campaigns WHERE id = ? AND status = 'active'"
-      : "SELECT * FROM campaigns WHERE status = 'active' ORDER BY created_at ASC",
+      : "SELECT * FROM campaigns WHERE status = 'active' ORDER BY CASE WHEN kind = 'ai' THEN 0 ELSE 1 END, created_at ASC",
     options.campaignId ? [options.campaignId] : [],
   );
   if (campaigns.length === 0) return { generated: 0, skipped: 0, campaigns: 0, reason: "No active campaigns." };
@@ -129,6 +260,7 @@ export async function generateCampaignMessages(options: {
     const toGenerate = Math.max(0, Math.min(targetPerCampaign - backlog, options.limit ? targetPerCampaign : targetPerCampaign));
     if (toGenerate === 0) continue;
 
+    const filter = campaignLeadFilter(campaign);
     const leads = await query<EligibleLead>(
       `SELECT l.id AS lead_id, l.business_id, l.business_key, l.email, l.email_source,
               COALESCE(NULLIF(l.business_name, ''), b.name, '') AS business_name,
@@ -137,18 +269,22 @@ export async function generateCampaignMessages(options: {
               COALESCE(l.city, b.city) AS city,
               COALESCE(l.region, b.region) AS region,
               COALESCE(l.country, b.country) AS country,
-              COALESCE(l.source, b.source) AS source
+              COALESCE(l.source, b.source) AS source,
+              l.website, l.website_status, l.qualification_score
        FROM leads l
        LEFT JOIN businesses b ON b.id = l.business_id
        WHERE l.status = 'active'
+         AND l.email_status = 'valid'
          AND l.expires_at > ?
-         AND l.website_status = 'no_website'
+         AND COALESCE(l.verification_expires_at, l.expires_at) > ?
+         ${campaignWebsiteClause(campaign)}
+         ${filter.clauses}
          AND NOT EXISTS (SELECT 1 FROM suppressions s WHERE s.email = l.email)
          AND NOT EXISTS (SELECT 1 FROM outreach_history h WHERE h.email = l.email OR h.business_key = l.business_key)
          AND NOT EXISTS (SELECT 1 FROM outreach_messages m WHERE m.email = l.email OR m.business_key = l.business_key)
        ORDER BY l.qualified_at ASC, l.id ASC
        LIMIT ?`,
-      [now, toGenerate],
+      [now, now, ...filter.args, toGenerate],
     );
 
     for (let index = 0; index < leads.length; index += 1) {
@@ -210,6 +346,14 @@ export async function generateCampaignMessages(options: {
             now,
             now,
           ],
+        },
+        {
+          sql: `UPDATE leads
+                SET assigned_campaign_id = ?,
+                    outreach_status = CASE WHEN outreach_status = 'not_contacted' THEN 'queued' ELSE outreach_status END,
+                    updated_at = ?
+                WHERE id = ?`,
+          args: [campaign.id, now, lead.lead_id],
         },
       ];
       await batch(statements);
@@ -278,6 +422,10 @@ async function markRecipientBounce(messageId: string, email: string, businessKey
             VALUES (?, 'hard_bounce', ?, 'gmail_smtp', ?, ?, ?)
             ON CONFLICT(email) DO NOTHING`,
       args: [email, businessKey, error.slice(0, 200), now, now],
+    },
+    {
+      sql: `UPDATE leads SET outreach_status = 'bounced', bounced_at = COALESCE(bounced_at, ?), updated_at = ? WHERE email = ?`,
+      args: [now, now, email],
     },
   ]);
 }
@@ -360,6 +508,15 @@ export async function sendDueMessages(options: {
     const allowance = await getDailySendAllowance();
     return pausedSummary((await getSetting("safety_hold_reason", "")) || "Automation is paused.", allowance.remainingToday);
   }
+  if (!(await isSendingEnabled())) {
+    const allowance = await getDailySendAllowance();
+    return pausedSummary("Sending is disabled in automation settings.", allowance.remainingToday);
+  }
+  const deliverabilityHold = await isSendingBlockedByDeliverability();
+  if (deliverabilityHold.blocked) {
+    const allowance = await getDailySendAllowance();
+    return pausedSummary(`Deliverability guard: ${deliverabilityHold.reason}`, allowance.remainingToday);
+  }
 
   const account = await getGmailAccount();
   if (!account || account.status === "disconnected" || !account.app_password_enc || !account.email) {
@@ -383,6 +540,21 @@ export async function sendDueMessages(options: {
   };
   if (remainingToday <= 0) {
     log?.("info", "Daily sending allowance already used; nothing to send.", { effectiveLimit: allowance.effectiveLimit });
+    return summary;
+  }
+
+  const hourlyLimit = Math.max(1, Math.round(await getNumberSetting("hourly_send_limit", 5)));
+  const maxPerProspect = Math.max(1, Math.round(await getNumberSetting("max_emails_per_prospect", 1)));
+  const nowDate = new Date();
+  const hourStart = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate(), nowDate.getUTCHours()));
+  const hourlyRows = await query<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM outreach_history WHERE sent_at IS NOT NULL AND sent_at >= ?",
+    [hourStart.toISOString()],
+  );
+  let hourlySent = Number(hourlyRows[0]?.n ?? 0);
+  if (hourlySent >= hourlyLimit) {
+    summary.reason = `Hourly sending limit reached (${hourlySent}/${hourlyLimit}).`;
+    log?.("info", summary.reason);
     return summary;
   }
 
@@ -467,6 +639,59 @@ export async function sendDueMessages(options: {
       continue;
     }
 
+    const sentToProspect = await query<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM outreach_messages WHERE email = ? AND status = 'sent'",
+      [message.email],
+    );
+    if (Number(sentToProspect[0]?.n ?? 0) >= maxPerProspect) {
+      await run(
+        "UPDATE outreach_messages SET status = 'skipped', error = ?, updated_at = ? WHERE id = ?",
+        ["max emails per prospect reached", nowIso(), message.id],
+      );
+      summary.skipped += 1;
+      continue;
+    }
+
+    const freshness = await ensureLeadFreshForSend(message.email);
+    if (!freshness.ok) {
+      if (freshness.outcome === "retryable" || freshness.outcome === "provider_error" || freshness.outcome === "pending") {
+        await run(
+          `UPDATE outreach_messages
+           SET status = 'retry', next_attempt_at = ?, error = ?, updated_at = ?
+           WHERE id = ? AND status IN ('queued', 'retry')`,
+          [
+            new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+            `Pre-send re-verification deferred: ${freshness.reason ?? freshness.outcome}`.slice(0, 500),
+            nowIso(),
+            message.id,
+          ],
+        );
+        summary.retried += 1;
+        log?.("warn", `Pre-send re-verification deferred for ${message.email}`, {
+          messageId: message.id,
+          outcome: freshness.outcome,
+        });
+        continue;
+      }
+      await batch([
+        {
+          sql: "UPDATE outreach_messages SET status = 'skipped', error = ?, updated_at = ? WHERE id = ?",
+          args: [`Pre-send verification failed: ${freshness.reason ?? freshness.outcome}`.slice(0, 500), nowIso(), message.id],
+        },
+        {
+          sql: "UPDATE outreach_history SET status = 'failed_permanent', error = ?, updated_at = ? WHERE email = ? AND business_key = ? AND status = 'queued'",
+          args: [`Pre-send verification failed: ${freshness.reason ?? freshness.outcome}`.slice(0, 500), nowIso(), message.email, message.business_key],
+        },
+      ]);
+      summary.skipped += 1;
+      continue;
+    }
+
+    if (hourlySent >= hourlyLimit) {
+      summary.reason = `Hourly sending limit reached (${hourlySent}/${hourlyLimit}).`;
+      break;
+    }
+
     const campaignCapacity = await campaignRemaining(message.campaign_id);
     if (campaignCapacity <= 0) {
       // Campaign hit its own limit; skip it for this run by peeking next message
@@ -522,9 +747,17 @@ export async function sendDueMessages(options: {
                 WHERE email = ? AND business_key = ?`,
           args: [sentAt, result.id, result.threadId, message.id, sentAt, message.email, message.business_key],
         },
+        {
+          sql: `UPDATE leads
+                SET outreach_status = 'sent', last_contacted_at = ?,
+                    assigned_campaign_id = COALESCE(assigned_campaign_id, ?), updated_at = ?
+                WHERE email = ?`,
+          args: [sentAt, message.campaign_id, sentAt, message.email],
+        },
       ]);
       summary.sent += 1;
       remainingToday -= 1;
+      hourlySent += 1;
       const cached = campaignSentCache.get(message.campaign_id);
       if (cached) cached.sent += 1;
       log?.("info", `Sent outreach to ${message.email}`, {
@@ -546,6 +779,14 @@ export async function sendDueMessages(options: {
           [messageText.slice(0, 500), nowIso(), message.id],
         );
         await pauseAutomation(`Gmail authentication/permission failure: ${messageText}`, "gmail_send");
+        await notify({
+          type: "gmail_auth",
+          level: "error",
+          title: "Gmail authentication failure",
+          message: `Gmail SMTP authentication/permission failed and automation was paused. Check the Gmail App Password and account status. ${messageText}`.slice(0, 2000),
+          dedupeKey: `gmail_auth:${new Date().toISOString().slice(0, 10)}:${error instanceof GmailError ? error.kind : "auth"}`,
+          data: { source: "gmail_send" },
+        });
         summary.paused = true;
         summary.reason = messageText;
         log?.("error", "Gmail auth failure; automation paused", { error: messageText });
@@ -630,6 +871,14 @@ export async function syncGmailAndSafety(options: {
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof GmailError && error.kind === "auth") {
       await pauseAutomation(`Gmail authentication failure during sync: ${message}`, "gmail_sync");
+      await notify({
+        type: "gmail_auth",
+        level: "error",
+        title: "Gmail authentication failure during inbox sync",
+        message: `Gmail inbox sync authentication failed and sending was paused. Check the Gmail App Password and IMAP access. ${message}`.slice(0, 2000),
+        dedupeKey: `gmail_auth:${new Date().toISOString().slice(0, 10)}:sync`,
+        data: { source: "gmail_sync" },
+      });
     }
     options.log?.("error", `Gmail sync failed: ${message}`);
     throw error;

@@ -3,6 +3,7 @@ import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { nowIso, query, run, setSetting } from "@/lib/db";
 import { suppressEmail } from "@/lib/suppressions";
 import { normalizeEmailAddress, validateEmailSyntax } from "@/lib/verification/validate";
+import { notify } from "@/lib/notifications";
 
 /**
  * Sending and optional inbox sync use Gmail SMTP/IMAP App Passwords.
@@ -525,6 +526,60 @@ export function looksLikeOptOut(text: string): boolean {
   return OPT_OUT_PATTERN.test(text);
 }
 
+export type ReplyClassification =
+  | "interested"
+  | "not_interested"
+  | "info_request"
+  | "referral"
+  | "out_of_office"
+  | "unsubscribe"
+  | "other";
+
+/**
+ * Conservative recipient-intent classification. The result is a review signal
+ * for the owner; it never triggers an automatic AI reply.
+ */
+export function classifyReply(text: string): ReplyClassification {
+  const value = (text ?? "").toLowerCase();
+  if (looksLikeOptOut(value)) return "unsubscribe";
+  if (
+    /\b(out of (?:the )?office|automatic(?:al)? reply|auto[\s-]?reply|on (?:annual )?leave|away from (?:the )?office|vacation reply|currently out)\b/i.test(
+      value,
+    )
+  ) {
+    return "out_of_office";
+  }
+  if (
+    /\b(not interested|no thanks|no thank you|don't contact|do not contact|not a (?:good )?fit|not right now|please stop|decline)\b/i.test(
+      value,
+    )
+  ) {
+    return "not_interested";
+  }
+  if (
+    /\b(please contact|reach out to|forward(?:ing|ed)? (?:this|to)|cc(?:'d|ing)?|my colleague|our (?:manager|director|team)|the person (?:in charge|responsible)|copied)\b/i.test(
+      value,
+    )
+  ) {
+    return "referral";
+  }
+  if (
+    /\b(send (?:me )?(?:more )?(?:information|info|details|brochure|pricing|rates)|more information|more details|what do you offer|how does (?:it|this) work|can you (?:share|send)|request (?:a )?quote|pricing|cost estimate)\b/i.test(
+      value,
+    )
+  ) {
+    return "info_request";
+  }
+  if (
+    /\b(interested|schedule (?:a )?(?:call|meeting|demo)|book (?:a )?call|happy to (?:chat|talk|discuss)|let'?s (?:talk|chat|connect)|would love to|looking forward to (?:hearing|talking))\b/i.test(
+      value,
+    )
+  ) {
+    return "interested";
+  }
+  return "other";
+}
+
 export interface GmailSyncSummary {
   skipped: boolean;
   reason?: string;
@@ -671,13 +726,16 @@ export async function syncGmailActivity(): Promise<GmailSyncSummary> {
     email: string;
     business_key: string;
     status: string;
+    campaign_id: string | null;
+    gmail_message_id: string | null;
+    gmail_thread_id: string | null;
   }>(
-    `SELECT email, business_key, status FROM outreach_history
-     WHERE sent_at IS NOT NULL AND sent_at >= ?`,
+    `SELECT email, business_key, status, campaign_id, gmail_message_id, gmail_thread_id
+     FROM outreach_history WHERE sent_at IS NOT NULL AND sent_at >= ?`,
     [new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString()],
   );
   const sentEmails = new Set(sentRows.map((row) => row.email));
-  const sentByEmail = new Map(sentRows.map((row) => [row.email, row.business_key]));
+  const sentByEmail = new Map(sentRows.map((row) => [row.email, row]));
 
   let client: Awaited<ReturnType<typeof openImap>> | null = null;
   try {
@@ -743,13 +801,17 @@ export async function syncGmailActivity(): Promise<GmailSyncSummary> {
                 await suppressEmail({
                   email,
                   reason: "hard_bounce",
-                  businessKey: sentByEmail.get(email) ?? null,
+                  businessKey: sentByEmail.get(email)?.business_key ?? null,
                   source: "gmail_dsn",
                   note: subject.slice(0, 200),
                 });
                 await run(
                   "UPDATE outreach_messages SET status = 'skipped', error = 'recipient bounced', updated_at = ? WHERE email = ? AND status IN ('queued', 'retry')",
                   [now, email],
+                );
+                await run(
+                  "UPDATE leads SET outreach_status = 'bounced', bounced_at = COALESCE(bounced_at, ?), updated_at = ? WHERE email = ?",
+                  [now, now, email],
                 );
               }
             }
@@ -763,15 +825,48 @@ export async function syncGmailActivity(): Promise<GmailSyncSummary> {
           ) {
             continue;
           }
-          const target = { email: from, businessKey: sentByEmail.get(from) ?? null };
+          const targetRow = sentByEmail.get(from);
+          const target = {
+            email: from,
+            businessKey: targetRow?.business_key ?? null,
+            campaignId: targetRow?.campaign_id ?? null,
+            status: targetRow?.status ?? "",
+          };
+          if (!targetRow || !["sent", "replied"].includes(targetRow.status)) continue;
+          const classification = classifyReply(decoded.text);
+          const excerpt = decoded.text
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 300);
+          const isOptOut = classification === "unsubscribe" || looksLikeOptOut(decoded.text);
+          const effectiveClassification: ReplyClassification = isOptOut ? "unsubscribe" : classification;
           const updated = await run(
             `UPDATE outreach_history
-             SET status = 'replied', replied_at = COALESCE(replied_at, ?), updated_at = ?
+             SET status = 'replied', replied_at = COALESCE(replied_at, ?),
+                 reply_classification = ?, reply_excerpt = ?, updated_at = ?
              WHERE email = ? AND status = 'sent'`,
-            [now, now, target.email],
+            [now, effectiveClassification, excerpt || null, now, target.email],
           );
+          const isNewReply = updated > 0;
           if (updated > 0) replies += 1;
-          if (updated > 0 && looksLikeOptOut(decoded.text)) {
+          if (isNewReply) {
+            // Pause any follow-ups immediately once a human replies.
+            await run(
+              `UPDATE outreach_messages
+               SET status = 'skipped', error = 'recipient replied; follow-ups paused', updated_at = ?
+               WHERE email = ? AND status IN ('queued', 'retry')`,
+              [now, target.email],
+            );
+            await run(
+              `UPDATE leads
+               SET reply_status = 'replied', reply_classification = ?, reply_at = COALESCE(reply_at, ?),
+                   outreach_status = 'replied', updated_at = ?
+               WHERE email = ?`,
+              [effectiveClassification, now, now, target.email],
+            );
+          }
+          if (isOptOut) {
             await suppressEmail({
               email: target.email,
               reason: "unsubscribe",
@@ -779,6 +874,25 @@ export async function syncGmailActivity(): Promise<GmailSyncSummary> {
               source: "gmail_reply",
               note: "Recipient requested an opt-out in a reply.",
               optOut: true,
+            });
+          } else if (
+            isNewReply &&
+            targetRow.status === "sent" &&
+            ["interested", "info_request", "referral"].includes(effectiveClassification)
+          ) {
+            await notify({
+              type: "qualified_reply",
+              level: "info",
+              title: `Qualified reply (${effectiveClassification.replace("_", " ")})`,
+              message: `${from} replied to campaign ${target.campaignId ?? "unknown"}: ${excerpt || subject}`,
+              dedupeKey: `reply:${from}:${effectiveClassification}`,
+              data: {
+                email: from,
+                businessKey: target.businessKey,
+                campaignId: target.campaignId,
+                classification: effectiveClassification,
+                excerpt,
+              },
             });
           }
         }

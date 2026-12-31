@@ -48,6 +48,14 @@ const admin = await import("@/lib/admin-actions");
 const cronAuth = await import("@/lib/cron-auth");
 const appSecrets = await import("@/lib/app-secrets");
 const gmail = await import("@/lib/gmail");
+const aiProvider = await import("@/lib/ai/provider");
+const bulk = await import("@/lib/discovery/bulk");
+const enrichment = await import("@/lib/discovery/enrichment");
+const verificationProvider = await import("@/lib/verification/provider");
+const reverify = await import("@/lib/verification/reverify");
+const deliverability = await import("@/lib/deliverability");
+const notifications = await import("@/lib/notifications");
+const autonomy = await import("@/lib/autonomy");
 
 type Test = { name: string; fn: () => Promise<void> | void };
 const tests: Test[] = [];
@@ -74,6 +82,35 @@ async function count(sql: string, args: import("@/lib/db").DbValue[] = []): Prom
 
 async function setting(key: string): Promise<string> {
   return db.getSetting(key, "");
+}
+
+function setTestEnv(updates: Record<string, string | undefined>): () => void {
+  const previous: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(updates)) {
+    previous[key] = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  return () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+function clearAiEnv(provider: string | undefined = undefined): () => void {
+  return setTestEnv({
+    AI_PROVIDER: provider,
+    GEMINI_API_KEY: undefined,
+    GOOGLE_API_KEY: undefined,
+    AI_API_KEY: undefined,
+    GEMINI_MODEL: undefined,
+    AI_MODEL: undefined,
+    GEMINI_API_BASE_URL: undefined,
+    AI_API_BASE_URL: undefined,
+    GOOGLE_GEMINI_BASE_URL: undefined,
+  });
 }
 
 const ISO = () => new Date().toISOString();
@@ -166,9 +203,11 @@ async function insertLeadRow(options: {
     `INSERT INTO leads (id, business_id, business_key, email, email_source, email_is_role, email_domain,
        verification_method, confidence, stage1_summary, stage2_summary, business_name, category, trade_key,
        city, region, country, source, source_url, website, website_status, website_evidence,
-       status, qualified_at, expires_at, created_at, updated_at)
+       email_status, qualification_score, verification_provider, verified_at, verification_expires_at,
+       outreach_status, status, qualified_at, expires_at, created_at, updated_at)
      VALUES (?,?,?,?,?,0,?,?,'high','{}','{}',?,'plumber','plumber','Lagos','Lagos','Nigeria','osm',
-       'https://osm.test',NULL,'no_website','{"rule":"source_absent"}',?,?,?,?,?)`,
+       'https://osm.test',NULL,'no_website','{"rule":"source_absent"}',
+       'valid',80,'builtin',?,?,'not_contacted',?,?,?,?,?)`,
     [
       options.id,
       options.businessId,
@@ -178,6 +217,8 @@ async function insertLeadRow(options: {
       options.email.split("@")[1] ?? "",
       "dns_mx+smtp_rcpt",
       options.businessName ?? options.businessKey,
+      qualifiedAt,
+      expiresAt,
       options.status ?? "active",
       qualifiedAt,
       expiresAt,
@@ -206,6 +247,26 @@ async function createEligibleLead(name: string, email: string): Promise<{ busine
   const leadId = `lead_test_${name.replace(/\W+/g, "_")}`;
   await insertLeadRow({ id: leadId, businessId: business.id, businessKey: business.business_key, businessName: name, email });
   return { businessId: business.id, businessKey: business.business_key, leadId };
+}
+
+async function createTargetedLead(options: {
+  name: string;
+  email: string;
+  city: string;
+  country: string;
+  tradeKey: string;
+  category: string;
+}): Promise<{ businessId: string; businessKey: string; leadId: string }> {
+  const created = await createEligibleLead(options.name, options.email);
+  await db.run(
+    "UPDATE leads SET city = ?, country = ?, trade_key = ?, category = ? WHERE id = ?",
+    [options.city, options.country, options.tradeKey, options.category, created.leadId],
+  );
+  await db.run(
+    "UPDATE businesses SET city = ?, country = ?, trade_key = ?, category = ? WHERE id = ?",
+    [options.city, options.country, options.tradeKey, options.category, created.businessId],
+  );
+  return created;
 }
 
 function jsonRequest(url: string, headers: Record<string, string> = {}): Request {
@@ -465,7 +526,24 @@ test("verification stages: independent DNS/MX + SMTP signals and uncertain outco
 
 test("schema/migration: initializes V3 schema defaults and deterministic business identity", async () => {
   await fresh();
-  assert.equal(await setting("schema_version"), "3");
+  assert.equal(await setting("schema_version"), "5");
+  assert.equal(await setting("qualification_mode"), "no_website");
+  assert.equal(await setting("prospect_target"), "1000");
+  assert.equal(await setting("automation_cycle_hours"), "12");
+  assert.equal(await setting("discovery_enabled"), "true");
+  assert.equal(await setting("sending_enabled"), "true");
+  assert.equal(await count("SELECT COUNT(*) AS n FROM notifications"), 0);
+  assert.equal(await count("SELECT COUNT(*) AS n FROM scheduler_cycles"), 0);
+  const leadCols = await db.query<{ name: string }>("PRAGMA table_info(leads)");
+  assert.ok(leadCols.some((col) => col.name === "email_status"));
+  assert.ok(leadCols.some((col) => col.name === "qualification_score"));
+  assert.ok(leadCols.some((col) => col.name === "outreach_status"));
+  assert.ok(leadCols.some((col) => col.name === "verification_expires_at"));
+  assert.equal(await setting("ai_autopilot"), "false");
+  assert.equal(await setting("ai_target_country"), "Nigeria");
+  assert.equal(await setting("ai_notes"), "");
+  assert.equal(await count("SELECT COUNT(*) AS n FROM ai_settings WHERE id = 'default'"), 1);
+  assert.equal(await count("SELECT COUNT(*) AS n FROM discovery_runs"), 0);
   assert.equal(await setting("daily_send_limit"), "15");
   assert.equal(await setting("retention_days"), "20");
   assert.equal(await count("SELECT COUNT(*) AS n FROM email_templates WHERE id = 'default'"), 1);
@@ -1371,6 +1449,899 @@ test("gmail helpers: SMTP App Password validation, MIME headers, encrypted stora
   assert.equal("redirectUri" in dashboard.gmail, false);
 });
 
+test("worker loop: stays alive between long polls, records heartbeat, and stops promptly", async () => {
+  await fresh();
+  const controller = new AbortController();
+  const logs: string[] = [];
+  const loop = worker.runWorkerLoop({
+    workerId: "test-loop-worker",
+    pollMs: 60_000,
+    timeBudgetMs: 1_000,
+    jobTimeBudgetMs: 1_000,
+    maxJobs: 1,
+    signal: controller.signal,
+    log: (level, message) => {
+      logs.push(`${level}:${message}`);
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const abortedAt = Date.now();
+  controller.abort();
+  await loop;
+  assert.ok(Date.now() - abortedAt < 2_000, "abort should interrupt the idle poll promptly");
+  assert.equal(await setting("worker_heartbeat_id"), "test-loop-worker");
+  assert.ok(await setting("worker_heartbeat_at"));
+  assert.ok(logs.some((line) => line.includes("Worker started")));
+  assert.ok(logs.some((line) => line.includes("automatic daily workflow")));
+  assert.ok(logs.some((line) => line.includes("Worker stopped")));
+});
+
+test("AI provider: built-in fallback is safe, Gemini request is mocked, errors/unsafe copy fall back", async () => {
+  await fresh();
+  const restoreEnv = clearAiEnv("gemini");
+  try {
+    const brief = { industry: "Restaurants", country: "Nigeria", city: "Lagos", senderName: "Ada" };
+    const fallback = await aiProvider.generateCampaignTemplate(brief);
+    assert.equal(fallback.source, "fallback");
+    assert.equal(fallback.provider, "template");
+    assert.ok(fallback.warning?.includes("No Gemini API key"));
+    assert.ok(fallback.subject.includes("{{business_name}}"));
+    assert.ok(fallback.body.includes("{{unsubscribe_url}}"));
+    assert.ok(fallback.body.includes("{{sender_name}}"));
+    const withNotes = await aiProvider.generateCampaignTemplate({
+      ...brief,
+      notes: "Mention our free website consultation.\n",
+    });
+    assert.ok(withNotes.body.includes("Mention our free website consultation."));
+    const withUnsafeNotes = await aiProvider.generateCampaignTemplate({
+      ...brief,
+      notes: "I visited your website and it looks outdated.",
+    });
+    assert.equal(withUnsafeNotes.source, "fallback");
+    assert.equal(withUnsafeNotes.body.includes("I visited your website"), false);
+    assert.ok(withUnsafeNotes.body.includes("{{unsubscribe_url}}"));
+    assert.equal(aiProvider.normalizeAiNotes("  A\u0000B\r\n\r\n\r\nC  "), "AB\n\nC");
+    assert.equal(aiProvider.normalizeAiNotes("x".repeat(900)).length, aiProvider.MAX_AI_NOTES_LENGTH);
+
+    const safe = aiProvider.ensureTemplateSafety(
+      "Hello {{business_name}}",
+      "We build simple websites for local restaurants. Would you be open to a short chat?",
+    );
+    assert.ok(safe);
+    assert.ok(safe.body.includes("{{unsubscribe_url}}"));
+    assert.ok(safe.body.includes("{{sender_name}}"));
+    assert.equal(
+      aiProvider.ensureTemplateSafety(
+        "Website for {{business_name}}",
+        "I visited your website and it looks outdated. Unsubscribe: {{unsubscribe_url}}. Thanks, {{sender_name}}",
+      ),
+      null,
+    );
+
+    const status = await aiProvider.saveAiProviderSettings({
+      provider: "gemini",
+      model: "gemini-test",
+      apiKey: "secret-test-key",
+    });
+    assert.equal(status.configured, true);
+    assert.equal(status.keySource, "admin");
+    assert.equal(status.model, "gemini-test");
+    const settingsRow = await db.query<{ api_key_enc: string | null }>(
+      "SELECT api_key_enc FROM ai_settings WHERE id = 'default'",
+    );
+    assert.ok(settingsRow[0]?.api_key_enc?.startsWith("v1."));
+    assert.equal(settingsRow[0]?.api_key_enc?.includes("secret-test-key"), false);
+
+    const calls: Array<{ url: string; key?: string; body?: string }> = [];
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({
+        url: String(input),
+        key: headers["x-goog-api-key"],
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      subject: "A website for {{business_name}}?",
+                      body:
+                        "Hi {{business_name}}, I offer website development services for restaurants in Lagos. A simple mobile-friendly site can help customers find your menu and location.\n\nIf you would prefer not to hear from me, use {{unsubscribe_url}}.\n\nThanks,\n{{sender_name}}",
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const gemini = await aiProvider.generateCampaignTemplate(
+      { ...brief, notes: "Mention our free website consultation and Lagos focus." },
+      { fetchImpl: mockFetch, timeoutMs: 5_000 },
+    );
+    assert.equal(gemini.source, "gemini");
+    assert.equal(gemini.provider, "gemini");
+    assert.equal(gemini.model, "gemini-test");
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0]?.url.includes("/models/gemini-test:generateContent"));
+    assert.equal(calls[0]?.key, "secret-test-key");
+    assert.ok(calls[0]?.body?.includes("Mention our free website consultation and Lagos focus."));
+    assert.equal(gemini.subject, "A website for {{business_name}}?");
+
+    const unsafeFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      subject: "Hello {{business_name}}",
+                      body:
+                        "I visited your website and it looks broken. You should hire me. Unsubscribe: {{unsubscribe_url}}. Thanks, {{sender_name}}",
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    const unsafe = await aiProvider.generateCampaignTemplate(brief, { fetchImpl: unsafeFetch, timeoutMs: 5_000 });
+    assert.equal(unsafe.source, "fallback");
+    assert.ok(unsafe.warning?.includes("unsafe"));
+
+    const errorFetch = (async () =>
+      new Response(JSON.stringify({ error: { message: "quota exceeded" } }), {
+        status: 429,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    const failed = await aiProvider.generateCampaignTemplate(brief, { fetchImpl: errorFetch, timeoutMs: 5_000 });
+    assert.equal(failed.source, "fallback");
+    assert.ok(failed.warning?.includes("quota exceeded"));
+    assert.ok(failed.body.includes("website development services"));
+
+    const cleared = await aiProvider.saveAiProviderSettings({ clearApiKey: true });
+    assert.equal(cleared.keySource, "none");
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("AI campaigns: target filtering, idempotent generation, preview, approval and regeneration", async () => {
+  await fresh();
+  const restoreEnv = clearAiEnv();
+  try {
+    await db.run("UPDATE campaigns SET status = 'paused' WHERE id = 'default'");
+    await admin.runAdminAction("save_settings", { settings: { sender_name: "Ada Lovelace" } });
+    await createTargetedLead({
+      name: "Lagos Grill",
+      email: "owner@lagosgrill.com",
+      city: "Lagos",
+      country: "Nigeria",
+      tradeKey: "restaurant",
+      category: "Restaurant",
+    });
+    await createTargetedLead({
+      name: "Abuja Grill",
+      email: "owner@abujagrill.com",
+      city: "Abuja",
+      country: "Nigeria",
+      tradeKey: "restaurant",
+      category: "Restaurant",
+    });
+    await createTargetedLead({
+      name: "Lagos Plumber",
+      email: "owner@lagosplumber.com",
+      city: "Lagos",
+      country: "Nigeria",
+      tradeKey: "plumber",
+      category: "Plumber",
+    });
+    await createTargetedLead({
+      name: "Accra Grill",
+      email: "owner@accragrill.com",
+      city: "Lagos",
+      country: "Ghana",
+      tradeKey: "restaurant",
+      category: "Restaurant",
+    });
+
+    const saved = await admin.runAdminAction("save_ai_settings", {
+      provider: "template",
+      model: "built-in-template-v1",
+      targetCountry: "Nigeria",
+      targetCity: "Lagos",
+      targetIndustry: "Restaurants",
+      notes: "  Mention our free website consultation and Lagos focus.  ",
+      autopilot: false,
+    });
+    assert.equal((saved.result as { autopilot: boolean }).autopilot, false);
+    assert.equal((saved.result as { target: { city: string } }).target.city, "Lagos");
+    assert.equal(
+      (saved.result as { notes: string }).notes,
+      "Mention our free website consultation and Lagos focus.",
+    );
+    assert.equal(await setting("ai_target_industry"), "Restaurants");
+    assert.equal(await setting("ai_notes"), "Mention our free website consultation and Lagos focus.");
+
+    assert.equal(
+      await campaigns.countEligibleLeadsForTarget({
+        kind: "ai",
+        target_country: "Nigeria",
+        target_city: "Lagos",
+        target_industry: "Restaurants",
+      }),
+      1,
+    );
+
+    const generated = await admin.runAdminAction("generate_ai_campaign", {});
+    const aiCampaign = generated.result.campaign as { id: string; status: string; generation_day: string };
+    const aiTemplate = generated.result.template as { subject: string; body: string };
+    assert.equal(aiCampaign.status, "draft");
+    assert.equal(generated.result.created, true);
+    assert.equal(generated.processQueue, false);
+    assert.ok(aiTemplate.subject.includes("{{business_name}}"));
+    assert.ok(aiTemplate.body.includes("{{unsubscribe_url}}"));
+    assert.ok(aiTemplate.body.includes("{{sender_name}}"));
+    assert.ok(aiTemplate.body.includes("Mention our free website consultation and Lagos focus."));
+
+    const generatedAgain = await admin.runAdminAction("generate_ai_campaign", {});
+    assert.equal(generatedAgain.result.created, false);
+    assert.equal((generatedAgain.result.campaign as { id: string }).id, aiCampaign.id);
+    assert.equal(await count("SELECT COUNT(*) AS n FROM campaigns WHERE kind = 'ai'"), 1);
+    assert.equal(await count("SELECT COUNT(*) AS n FROM email_templates"), 2);
+    await campaigns.generateCampaignMessages({ limit: 10 });
+    assert.equal(
+      await count("SELECT COUNT(*) AS n FROM outreach_messages WHERE campaign_id = ?", [aiCampaign.id]),
+      0,
+      "draft campaigns never queue messages",
+    );
+
+    const previewResult = await admin.runAdminAction("preview_ai_campaign", {});
+    const preview = previewResult.result.preview as {
+      messages: Array<{ email: string; businessName: string; subject: string; body: string; sample: boolean }>;
+    };
+    assert.equal(preview.messages.length, 1);
+    assert.equal(preview.messages[0]?.email, "owner@lagosgrill.com");
+    assert.equal(preview.messages[0]?.businessName, "Lagos Grill");
+    assert.equal(preview.messages[0]?.sample, false);
+    assert.ok(preview.messages[0]?.subject.includes("Lagos Grill"));
+    assert.ok(preview.messages[0]?.body.includes("Lagos Grill"));
+    assert.ok(preview.messages[0]?.body.includes("Ada Lovelace"));
+    assert.ok(preview.messages[0]?.body.includes("Mention our free website consultation and Lagos focus."));
+    assert.ok(preview.messages[0]?.body.includes("https://aplify.test/api/unsubscribe?token="));
+
+    const approved = await admin.runAdminAction("approve_ai_campaign", { campaignId: aiCampaign.id });
+    assert.equal((approved.result.campaign as { status: string }).status, "active");
+    assert.equal(approved.processQueue, true);
+    const processed = await worker.processDueJobs({
+      workerId: "test-worker",
+      maxJobs: 2,
+      timeBudgetMs: 5_000,
+      jobTimeBudgetMs: 5_000,
+    });
+    assert.ok(processed.completed >= 1);
+    const queued = await db.query<{ email: string; subject: string; body: string }>(
+      "SELECT email, subject, body FROM outreach_messages WHERE campaign_id = ?",
+      [aiCampaign.id],
+    );
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0]?.email, "owner@lagosgrill.com");
+    assert.ok(queued[0]?.subject.includes("Lagos Grill"));
+    assert.ok(queued[0]?.body.includes("Lagos Grill"));
+    assert.ok(queued[0]?.body.includes("Ada Lovelace"));
+    assert.ok(queued[0]?.body.includes("https://aplify.test/api/unsubscribe?token="));
+
+    const dashboard = await workflow.getDashboardData();
+    assert.equal(dashboard.aiCampaigns.todayCampaign?.id, aiCampaign.id);
+    assert.equal(dashboard.aiCampaigns.todayCampaign?.metrics.queued, 1);
+    assert.equal(dashboard.aiCampaigns.availableLeads, 0);
+    assert.equal(dashboard.aiCampaigns.autopilot, false);
+    assert.equal(dashboard.aiCampaigns.status.provider, "template");
+    assert.equal(dashboard.aiCampaigns.notes, "Mention our free website consultation and Lagos focus.");
+
+    const regenerated = await admin.runAdminAction("regenerate_ai_campaign", { campaignId: aiCampaign.id });
+    assert.equal(regenerated.result.refreshed, true);
+    assert.equal(
+      await count("SELECT COUNT(*) AS n FROM outreach_messages WHERE campaign_id = ?", [aiCampaign.id]),
+      0,
+      "unsent queued messages are removed when copy is regenerated",
+    );
+    assert.equal(
+      await count("SELECT COUNT(*) AS n FROM outreach_history WHERE campaign_id = ?", [aiCampaign.id]),
+      0,
+    );
+    await worker.processDueJobs({
+      workerId: "test-worker",
+      maxJobs: 2,
+      timeBudgetMs: 5_000,
+      jobTimeBudgetMs: 5_000,
+    });
+    assert.equal(
+      await count("SELECT COUNT(*) AS n FROM outreach_messages WHERE campaign_id = ?", [aiCampaign.id]),
+      1,
+    );
+    assert.equal(await count("SELECT COUNT(*) AS n FROM campaigns WHERE kind = 'ai'"), 1);
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("AI campaign autopilot: daily generation activates and reruns without duplicates", async () => {
+  await fresh();
+  const restoreEnv = clearAiEnv();
+  try {
+    await db.run("UPDATE campaigns SET status = 'paused' WHERE id = 'default'");
+    await admin.runAdminAction("save_settings", { settings: { sender_name: "Ada" } });
+    await createTargetedLead({
+      name: "Autopilot Diner",
+      email: "owner@autopilotdiner.com",
+      city: "Lagos",
+      country: "Nigeria",
+      tradeKey: "restaurant",
+      category: "Restaurant",
+    });
+
+    await assert.rejects(
+      () => admin.runAdminAction("save_ai_settings", { targetCountry: "Mars" }),
+      admin.ActionError,
+    );
+    await assert.rejects(
+      () => admin.runAdminAction("save_ai_settings", { targetIndustry: "   " }),
+      admin.ActionError,
+    );
+    await assert.rejects(
+      () => admin.runAdminAction("save_ai_settings", { notes: 123 }),
+      admin.ActionError,
+    );
+
+    const enabled = await admin.runAdminAction("save_ai_settings", {
+      provider: "template",
+      model: "built-in-template-v1",
+      targetCountry: "Nigeria",
+      targetCity: "Lagos",
+      targetIndustry: "Restaurants",
+      autopilot: true,
+    });
+    assert.equal((enabled.result as { autopilot: boolean }).autopilot, true);
+    assert.equal(enabled.processQueue, true);
+    assert.ok((enabled.result as { job: { id: string } }).job.id);
+    assert.equal(await setting("ai_autopilot"), "true");
+
+    const processed = await worker.processDueJobs({
+      workerId: "test-worker",
+      maxJobs: 2,
+      timeBudgetMs: 5_000,
+      jobTimeBudgetMs: 5_000,
+    });
+    assert.ok(processed.completed >= 1);
+    const rows = await db.query<{ id: string; status: string; approved_by: string }>(
+      "SELECT id, status, approved_by FROM campaigns WHERE kind = 'ai'",
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.status, "active");
+    assert.equal(rows[0]?.approved_by, "autopilot");
+    assert.equal(
+      await count("SELECT COUNT(*) AS n FROM outreach_messages WHERE campaign_id = ?", [rows[0]!.id]),
+      1,
+    );
+
+    const again = await admin.runAdminAction("generate_ai_campaign", {});
+    assert.equal(again.result.created, false);
+    assert.equal((again.result.campaign as { id: string }).id, rows[0]?.id);
+    assert.ok((again.result as { job: { id: string } | null }).job?.id);
+    await worker.processDueJobs({
+      workerId: "test-worker",
+      maxJobs: 2,
+      timeBudgetMs: 5_000,
+      jobTimeBudgetMs: 5_000,
+    });
+    assert.equal(await count("SELECT COUNT(*) AS n FROM campaigns WHERE kind = 'ai'"), 1);
+    assert.equal(
+      await count("SELECT COUNT(*) AS n FROM outreach_messages WHERE campaign_id = ?", [rows[0]!.id]),
+      1,
+    );
+    assert.equal(await count("SELECT COUNT(*) AS n FROM outreach_history WHERE campaign_id = ?", [rows[0]!.id]), 1);
+
+    const paused = await admin.runAdminAction("set_ai_campaign_status", {
+      campaignId: rows[0]!.id,
+      status: "paused",
+    });
+    assert.equal((paused.result.campaign as { status: string }).status, "paused");
+    assert.equal(paused.processQueue, false);
+    await assert.rejects(
+      () => admin.runAdminAction("set_ai_campaign_status", { campaignId: "missing", status: "active" }),
+      admin.ActionError,
+    );
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("bulk discovery: validation, persistent run, pause/resume/cancel and cooperative checkpoint stop", async () => {
+  await fresh();
+  assert.throws(() => bulk.normalizeBulkInput({ country: "Mars" }), /Country must be/);
+  assert.throws(
+    () => bulk.normalizeBulkInput({ country: "Nigeria", source: "osm", city: "Atlantis" }),
+    /supported city/,
+  );
+  assert.throws(() => bulk.normalizeBulkInput({ country: "Nigeria", target: 0 }), /positive number/);
+  const normalized = bulk.normalizeBulkInput({
+    country: "NG",
+    city: "Lagos",
+    industry: "Restaurants",
+    source: "overture",
+    target: 50_000,
+  });
+  assert.equal(normalized.country, "Nigeria");
+  assert.equal(normalized.countryCode, "NG");
+  assert.equal(normalized.target, 50_000);
+
+  await assert.rejects(
+    () => admin.runAdminAction("start_bulk_discovery", { country: "Mars" }),
+    admin.ActionError,
+  );
+  const started = await admin.runAdminAction("start_bulk_discovery", {
+    country: "Nigeria",
+    city: "Lagos",
+    industry: "Restaurants",
+    target: 20_000,
+    source: "auto",
+  });
+  const run = started.result.run as { id: string; status: string; job_id: string };
+  const job = started.result.job as { id: string; status: string; type: string };
+  assert.equal(started.result.created, true);
+  assert.equal(started.processQueue, true);
+  assert.equal(job.type, "discovery");
+  assert.equal(job.status, "pending");
+  assert.equal(run.status, "pending");
+  assert.equal(run.job_id, job.id);
+
+  const deduped = await admin.runAdminAction("start_bulk_discovery", {
+    country: "Nigeria",
+    city: "Lagos",
+    industry: "Restaurants",
+    target: 20_000,
+    source: "auto",
+  });
+  assert.equal(deduped.result.deduped, true);
+  assert.equal((deduped.result.run as { id: string }).id, run.id);
+  assert.equal(await count("SELECT COUNT(*) AS n FROM jobs WHERE type = 'discovery'"), 1);
+  assert.equal(await count("SELECT COUNT(*) AS n FROM discovery_runs"), 1);
+
+  const paused = await admin.runAdminAction("pause_job", { jobId: job.id });
+  assert.equal((paused.result.job as { status: string }).status, "paused");
+  assert.equal(await count("SELECT COUNT(*) AS n FROM discovery_runs WHERE id = ? AND status = 'paused'", [run.id]), 1);
+
+  const resumed = await admin.runAdminAction("resume_job", { jobId: job.id });
+  assert.equal((resumed.result.job as { status: string }).status, "pending");
+  assert.equal(resumed.processQueue, true);
+  assert.equal(await count("SELECT COUNT(*) AS n FROM discovery_runs WHERE id = ? AND status = 'pending'", [run.id]), 1);
+
+  const cancelled = await admin.runAdminAction("cancel_job", { jobId: job.id });
+  assert.equal((cancelled.result.job as { status: string }).status, "cancelled");
+  const cancelledRun = await db.query<{ status: string; finished_at: string | null }>(
+    "SELECT status, finished_at FROM discovery_runs WHERE id = ?",
+    [run.id],
+  );
+  assert.equal(cancelledRun[0]?.status, "cancelled");
+  assert.ok(cancelledRun[0]?.finished_at);
+  assert.equal(await bulk.getActiveBulkRun(), null);
+
+  // Cooperative handler stops before any source request when the job is paused.
+  const run2 = await bulk.createBulkDiscoveryRun({
+    country: "Nigeria",
+    city: "Lagos",
+    industry: "Restaurants",
+    target: 100,
+    source: "auto",
+  });
+  let checkpoints = 0;
+  const outcome = await bulk.runBulkDiscoveryJob(
+    {
+      jobId: "fake_job",
+      deadline: Date.now() + 5_000,
+      log: () => {},
+      checkpoint: async () => {
+        checkpoints += 1;
+      },
+      control: async () => "paused",
+    },
+    { runId: run2.id },
+  );
+  assert.equal(outcome.complete, false);
+  assert.equal(outcome.summary.state, "paused");
+  assert.equal(checkpoints, 0);
+  assert.equal(
+    await count("SELECT COUNT(*) AS n FROM discovery_runs WHERE id = ? AND status = 'paused'", [run2.id]),
+    1,
+  );
+  const activeAfterStop = await bulk.getActiveBulkRun();
+  assert.equal(activeAfterStop?.id, run2.id);
+
+  await assert.rejects(
+    () => admin.runAdminAction("pause_job", { jobId: "missing" }),
+    admin.ActionError,
+  );
+});
+
+test("V5 discovery enrichment: extracts public emails and honors robots/same-site boundaries", async () => {
+  assert.deepEqual(
+    enrichment.extractEmailsFromHtml(
+      `<a href="mailto:Owner%40Acme.co?subject=Hello">Email us</a><p>Plain: hello@acme.co</p><img src="x.png">`,
+      "https://acme.co/contact",
+    ).map((entry) => entry.email).sort(),
+    ["hello@acme.co", "owner@acme.co"],
+  );
+  assert.equal(
+    enrichment.extractEmailsFromHtml(`<a href="mailto:test@example.com">x</a>`, "https://acme.co/").length,
+    0,
+  );
+
+  const blockedFetch = (async (input: RequestInfo | URL) => {
+    assert.ok(String(input).endsWith("/robots.txt"));
+    return new Response("User-agent: *\nDisallow: /", {
+      status: 200,
+      headers: { "content-type": "text/plain" },
+    });
+  }) as typeof fetch;
+  const blocked = await enrichment.discoverBusinessContactEmails("https://blocked.example", {
+    fetchImpl: blockedFetch,
+  });
+  assert.equal(blocked.robotsBlocked, true);
+  assert.equal(blocked.pagesChecked, 0);
+  assert.equal(blocked.emails.length, 0);
+
+  const fetchedUrls: string[] = [];
+  const contactFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    fetchedUrls.push(url);
+    if (url.endsWith("/robots.txt")) {
+      return new Response("User-agent: *\nAllow: /", { status: 200, headers: { "content-type": "text/plain" } });
+    }
+    if (url.endsWith("/contact")) {
+      return new Response(`<html><body><a href="mailto:hello@acme.co">Hello</a></body></html>`, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    return new Response(
+      `<html><body><a href="/contact">Contact</a><a href="/outside">Outside</a>owner@acme.co</body></html>`,
+      { status: 200, headers: { "content-type": "text/html" } },
+    );
+  }) as typeof fetch;
+  const result = await enrichment.discoverBusinessContactEmails("https://acme.co/", { fetchImpl: contactFetch });
+  assert.equal(result.robotsBlocked, false);
+  assert.equal(result.pagesChecked, 2);
+  assert.deepEqual(result.emails.map((entry) => entry.email).sort(), ["hello@acme.co", "owner@acme.co"]);
+  assert.ok(fetchedUrls.some((url) => url.endsWith("/contact")));
+  assert.equal(fetchedUrls.some((url) => url.endsWith("/outside")), false);
+});
+
+test("V5 verification provider: maps explicit statuses and reports missing configuration", async () => {
+  const restoreEnv = setTestEnv({
+    EMAIL_VERIFICATION_PROVIDER: "generic_http",
+    EMAIL_VERIFICATION_PROVIDER_API_URL: "https://provider.test/verify",
+  });
+  try {
+    const providerFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { email?: string };
+      const local = (body.email ?? "").split("@")[0] ?? "";
+      const status = local.startsWith("valid")
+        ? "deliverable"
+        : local.startsWith("bad")
+          ? "undeliverable"
+          : local.startsWith("catch")
+            ? "accept_all"
+            : "error";
+      return new Response(JSON.stringify({ status }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    const valid = await verificationProvider.runExternalVerificationProvider("valid@acme.co", { fetchImpl: providerFetch });
+    assert.equal(valid?.status, "valid");
+    assert.equal(valid?.provider, "generic_http");
+    const invalid = await verificationProvider.runExternalVerificationProvider("bad@acme.co", { fetchImpl: providerFetch });
+    assert.equal(invalid?.status, "invalid");
+    const catchAll = await verificationProvider.runExternalVerificationProvider("catch@acme.co", { fetchImpl: providerFetch });
+    assert.equal(catchAll?.status, "catch_all");
+    const error = await verificationProvider.runExternalVerificationProvider("error@acme.co", { fetchImpl: providerFetch });
+    assert.equal(error?.status, "provider_error");
+    assert.equal(error?.retryable, true);
+
+    process.env.EMAIL_VERIFICATION_PROVIDER_API_URL = "";
+    const missing = await verificationProvider.runExternalVerificationProvider("valid@acme.co");
+    assert.equal(missing?.status, "provider_error");
+    assert.equal(missing?.outcome, "provider_not_configured");
+  } finally {
+    restoreEnv();
+  }
+
+  assert.equal(verificationProvider.statusFromSmtpOutcome("accepted", true, false), "valid");
+  assert.equal(verificationProvider.statusFromSmtpOutcome("catch_all", false, false), "catch_all");
+  assert.equal(verificationProvider.statusFromStageReason("NXDOMAIN"), "invalid");
+});
+
+test("V5 re-verification: fresh cache is skipped, expired validates, invalid suppresses", async () => {
+  await fresh();
+  const restoreEnv = setTestEnv({
+    EMAIL_VERIFICATION_PROVIDER: undefined,
+    EMAIL_VERIFICATION_PROVIDER_API_URL: undefined,
+  });
+  type LeadRow = {
+    id: string;
+    email: string;
+    business_key: string;
+    status: string;
+    email_status: string;
+    verification_expires_at: string | null;
+    expires_at: string;
+    qualification_score: number;
+  };
+  try {
+    const freshLead = await createEligibleLead("Fresh Verify Co", "fresh@verify.co");
+    const [freshRow] = await db.query<LeadRow>("SELECT * FROM leads WHERE id = ?", [freshLead.leadId]);
+    assert.ok(freshRow);
+    const noDns: import("@/lib/verification/dns").DnsResolver = {
+      resolve: async () => {
+        throw new Error("Fresh lead must not trigger DNS");
+      },
+    };
+    const cached = await reverify.reverifyLead(freshRow, { deps: { resolver: noDns } });
+    assert.equal(cached.outcome, "fresh");
+
+    const staleLead = await createEligibleLead("Stale Verify Co", "stale@verify.co");
+    const past = daysAgo(2);
+    await db.run("UPDATE leads SET verification_expires_at = ?, expires_at = ? WHERE id = ?", [past, past, staleLead.leadId]);
+    const [staleRow] = await db.query<LeadRow>("SELECT * FROM leads WHERE id = ?", [staleLead.leadId]);
+    const verified = await reverify.reverifyLead(staleRow, {
+      deps: { resolver: mxResolver(["mx.verify.co"]), smtpProbe: async () => smtpResult("accepted") },
+    });
+    assert.equal(verified.outcome, "verified");
+    const [verifiedRow] = await db.query<{ email_status: string; verification_expires_at: string }>(
+      "SELECT email_status, verification_expires_at FROM leads WHERE id = ?",
+      [staleLead.leadId],
+    );
+    assert.equal(verifiedRow.email_status, "valid");
+    assert.ok(Date.parse(verifiedRow.verification_expires_at) > Date.now());
+
+    const badLead = await createEligibleLead("Bad Verify Co", "bad@verify.co");
+    await db.run("UPDATE leads SET verification_expires_at = ?, expires_at = ? WHERE id = ?", [past, past, badLead.leadId]);
+    const [badRow] = await db.query<LeadRow>("SELECT * FROM leads WHERE id = ?", [badLead.leadId]);
+    const invalid = await reverify.reverifyLead(badRow, {
+      deps: { resolver: mxResolver([], { status: 3 }) },
+    });
+    assert.equal(invalid.outcome, "invalid");
+    assert.equal(invalid.status, "invalid");
+    assert.equal(
+      await count("SELECT COUNT(*) AS n FROM suppressions WHERE email = ? AND reason = 'invalid_email'", ["bad@verify.co"]),
+      1,
+    );
+
+    const preflight = await reverify.ensureLeadFreshForSend("missing@verify.co");
+    assert.equal(preflight.ok, false);
+    assert.equal(preflight.outcome, "missing_lead");
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("V5 deliverability: records SPF/DKIM/DMARC, blocks high risk, and guard can be disabled", async () => {
+  await fresh();
+  const authResolver: import("@/lib/verification/dns").DnsResolver = {
+    async resolve(name, type) {
+      if (type === "TXT" && name === "example.com") {
+        return { status: 0, records: [{ type: 16, name, data: "v=spf1 -all" }] };
+      }
+      if (type === "TXT" && name === "_dmarc.example.com") {
+        return { status: 0, records: [{ type: 16, name, data: "v=DMARC1; p=reject" }] };
+      }
+      if (type === "CNAME" && name === "google._domainkey.example.com") {
+        return { status: 0, records: [{ type: 5, name, data: "google._domainkey.example.test" }] };
+      }
+      return { status: 0, records: [] };
+    },
+  };
+  const health = await deliverability.checkSenderHealth({ domain: "example.com", resolver: authResolver });
+  assert.equal(health.spf, "present");
+  assert.equal(health.dkim, "present");
+  assert.equal(health.dmarc, "present");
+  assert.equal(health.risk, "low");
+  assert.equal((await deliverability.getSenderHealth()).domain, "example.com");
+
+  const restoreEnv = setTestEnv({ SENDER_DOMAIN: "bad.example" });
+  try {
+    const emptyResolver: import("@/lib/verification/dns").DnsResolver = {
+      resolve: async () => ({ status: 0, records: [] }),
+    };
+    const high = await deliverability.runDeliverabilityCheck({ resolver: emptyResolver });
+    assert.equal(high.risk, "high");
+    assert.equal(await automation.isAutomationPaused(), true);
+    assert.equal((await deliverability.isSendingBlockedByDeliverability()).blocked, true);
+    assert.ok(await count("SELECT COUNT(*) AS n FROM notifications WHERE type = 'deliverability_pause'") >= 1);
+    await db.setSetting("deliverability_guard_enabled", "false");
+    assert.equal((await deliverability.isSendingBlockedByDeliverability()).blocked, false);
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("V5 notifications: durable de-duplication, listing and read state", async () => {
+  await fresh();
+  const first = await notifications.notify({ type: "info", title: "One", message: "Message", dedupeKey: "same-key" });
+  const second = await notifications.notify({ type: "info", title: "Two", message: "Again", dedupeKey: "same-key" });
+  assert.equal(first.created, true);
+  assert.equal(second.created, false);
+  assert.equal(await notifications.unreadNotificationCount(), 1);
+  assert.equal((await notifications.listNotifications(10)).length, 1);
+  await notifications.markNotificationsRead();
+  assert.equal(await notifications.unreadNotificationCount(), 0);
+});
+
+test("V5 autonomy filters and cycle keys: regions/countries/industries resolve without silent worldwide fallback", async () => {
+  await fresh();
+  const all = await autonomy.getDiscoveryFilters();
+  assert.ok(all.countryCodes.length >= 18);
+  assert.ok(all.places.length >= 40);
+  assert.equal(autonomy.cycleKeyFor(new Date("2026-01-01T00:30:00.000Z"), 12), "2026-01-01T00");
+  assert.equal(autonomy.cycleKeyFor(new Date("2026-01-01T13:30:00.000Z"), 12), "2026-01-01T12");
+  assert.equal(autonomy.nextCycleAt(new Date("2026-01-01T13:30:00.000Z"), 12), "2026-01-02T00:00:00.000Z");
+
+  await db.setSetting("discovery_regions", JSON.stringify(["Asia"]));
+  await db.setSetting("discovery_country_codes", "");
+  const asia = await autonomy.getDiscoveryFilters();
+  assert.ok(asia.countryCodes.includes("IN"));
+  assert.ok(asia.places.every((place) => {
+    const country = asia.countries.includes(place.country);
+    return country;
+  }));
+  assert.ok(asia.places.length > 0);
+
+  await db.setSetting("discovery_regions", JSON.stringify(["Europe"]));
+  await db.setSetting("discovery_country_codes", JSON.stringify(["NG", "US"]));
+  const conflicting = await autonomy.getDiscoveryFilters();
+  assert.deepEqual(conflicting.countryCodes, []);
+  assert.deepEqual(conflicting.places, []);
+});
+
+test("V5 campaign qualification: strict mode excludes websites; any-legitimate includes them", async () => {
+  await fresh();
+  const lead = await createEligibleLead("Website Mode Co", "hello@website-mode.co");
+  await db.run("UPDATE leads SET website_status = 'has_website' WHERE id = ?", [lead.leadId]);
+  await db.run("UPDATE businesses SET website_status = 'has_website' WHERE id = ?", [lead.businessId]);
+
+  const strict = await campaigns.findEligibleLeadsForCampaign({ qualification_mode: "no_website" }, 10);
+  assert.equal(strict.length, 0);
+  const anyMode = await campaigns.findEligibleLeadsForCampaign({ qualification_mode: "any_legitimate" }, 10);
+  assert.equal(anyMode.length, 1);
+  assert.equal(anyMode[0]?.email, "hello@website-mode.co");
+});
+
+test("V5 automation cycles: idempotent bucket, bounded child fan-out and discovery/sending toggles", async () => {
+  await fresh();
+  const first = await worker.ensureAutomationCycle("test", new Date("2026-02-03T04:00:00.000Z"));
+  const second = await worker.ensureAutomationCycle("test", new Date("2026-02-03T04:30:00.000Z"));
+  assert.equal(first.created, true);
+  assert.equal(second.created, false);
+  assert.equal(first.cycleKey, "2026-02-03T00");
+
+  const run = await worker.processDueJobs({ workerId: "cycle-test", maxJobs: 1, timeBudgetMs: 5_000, jobTimeBudgetMs: 2_000 });
+  assert.equal(run.completed + run.rescheduled >= 1, true);
+  const children = await db.query<{ type: string }>(
+    "SELECT type FROM jobs WHERE dedupe_key LIKE ? ORDER BY priority",
+    [`cycle:${first.cycleKey}:%`],
+  );
+  assert.deepEqual(
+    children.map((child) => child.type),
+    [
+      "discovery",
+      "website_qualification",
+      "website_enrichment",
+      "verification",
+      "lead_reverification",
+      "deliverability_check",
+      "gmail_sync",
+      "campaign_generation",
+      "gmail_send",
+      "cleanup",
+    ],
+  );
+  assert.equal(await count("SELECT COUNT(*) AS n FROM scheduler_cycles WHERE cycle_key = ?", [first.cycleKey]), 1);
+
+  await fresh();
+  await db.setSetting("discovery_enabled", "false");
+  await db.setSetting("sending_enabled", "false");
+  const toggled = await worker.ensureAutomationCycle("test", new Date("2026-02-04T04:00:00.000Z"));
+  await worker.processDueJobs({ workerId: "cycle-test", maxJobs: 1, timeBudgetMs: 5_000, jobTimeBudgetMs: 2_000 });
+  const toggledChildren = await db.query<{ type: string }>(
+    "SELECT type FROM jobs WHERE dedupe_key LIKE ?",
+    [`cycle:${toggled.cycleKey}:%`],
+  );
+  const types = toggledChildren.map((child) => child.type);
+  assert.equal(types.includes("discovery"), false);
+  assert.equal(types.includes("gmail_send"), false);
+  assert.ok(types.includes("verification"));
+});
+
+test("V5 dashboard aggregation and admin settings expose autonomous controls", async () => {
+  await fresh();
+  await createEligibleLead("Dashboard V5 Co", "dashboard@v5.co");
+  await notifications.notify({ type: "qualified_reply", title: "Reply", message: "Interested", dedupeKey: "dash-reply" });
+
+  const data = await workflow.getDashboardData();
+  assert.equal(data.prospects.target, 1000);
+  assert.equal(data.prospects.qualified, 1);
+  assert.equal(data.prospects.verifiedValid, 1);
+  assert.equal(data.leads[0]?.email_status, "valid");
+  assert.equal(data.leads[0]?.outreach_status, "not_contacted");
+  assert.ok(Array.isArray(data.scheduler.cycles));
+  assert.equal(data.scheduler.cycleHours, 12);
+  assert.equal(data.deliverability.guardEnabled, true);
+  assert.equal(data.notifications.length, 1);
+  assert.equal(data.unreadNotifications, 1);
+  assert.ok(data.counts.leads.byEmailStatus.valid >= 1);
+
+  await admin.runAdminAction("save_settings", {
+    settings: {
+      hourly_send_limit: "7",
+      max_emails_per_prospect: "3",
+      verification_expiry_days: "21",
+      qualification_min_score: "65",
+      prospect_target: "1200",
+      discovery_enabled: "false",
+      sending_enabled: "false",
+      deliverability_guard_enabled: "false",
+      automation_cycle_hours: "6",
+      automation_window_minutes: "90",
+      discovery_regions: "Africa, Europe",
+      discovery_country_codes: "NG, DE",
+      discovery_industries: "plumber, bakery",
+    },
+  });
+  assert.equal(await setting("hourly_send_limit"), "7");
+  assert.equal(await setting("max_emails_per_prospect"), "3");
+  assert.equal(await setting("verification_expiry_days"), "21");
+  assert.equal(await setting("prospect_target"), "1200");
+  assert.equal(await setting("discovery_enabled"), "false");
+  assert.deepEqual(JSON.parse(await setting("discovery_regions")), ["Africa", "Europe"]);
+  assert.deepEqual(JSON.parse(await setting("discovery_country_codes")), ["NG", "DE"]);
+  assert.deepEqual(JSON.parse(await setting("discovery_industries")), ["plumber", "bakery"]);
+
+  await admin.runAdminAction("save_ai_settings", {
+    provider: "template",
+    model: "built-in-template-v1",
+    targetCountry: "Kenya",
+    targetCity: "Nairobi",
+    targetIndustry: "Plumbers",
+    notes: "Use verified local facts only.",
+    campaignGoal: "Start a conversation",
+    campaignConstraints: "No fabricated claims",
+    autopilot: false,
+  });
+  assert.equal(await setting("ai_target_country"), "Kenya");
+  assert.equal(await setting("ai_campaign_goal"), "Start a conversation");
+  assert.equal(await setting("ai_campaign_constraints"), "No fabricated claims");
+});
+
+test("V5 reply classification: intent, opt-out and out-of-office are conservative", () => {
+  assert.equal(gmail.classifyReply("Yes, I am interested. Can we schedule a call?"), "interested");
+  assert.equal(gmail.classifyReply("Please unsubscribe me from this list."), "unsubscribe");
+  assert.equal(gmail.classifyReply("I am out of office until next week."), "out_of_office");
+  assert.equal(gmail.classifyReply("Not interested, thanks."), "not_interested");
+  assert.equal(gmail.classifyReply("Please contact my colleague in operations."), "referral");
+  assert.equal(gmail.classifyReply("Can you send more information about pricing?"), "info_request");
+  assert.equal(gmail.classifyReply("Thanks for the note."), "other");
+});
+
 test("legacy V1 database resets to a clean V3 schema without importing records", async () => {
   await db.closeDb();
   const legacyPath = join(tempDir, "legacy.db");
@@ -1416,7 +2387,7 @@ test("legacy V1 database resets to a clean V3 schema without importing records",
     process.env.APLIFY_DB_URL = `file:${legacyPath}`;
     await db.ensureDb();
 
-    assert.equal(await setting("schema_version"), "3");
+    assert.equal(await setting("schema_version"), "5");
     assert.equal(await count("SELECT COUNT(*) AS n FROM businesses"), 0, "legacy records are purged, never imported");
     assert.equal(await count("SELECT COUNT(*) AS n FROM leads"), 0, "legacy emails are not treated as verified leads");
     assert.equal(await count("SELECT COUNT(*) AS n FROM email_verification_queue"), 0);
@@ -1473,7 +2444,7 @@ test("a stale half-migrated database with businesses_v1 is reset cleanly", async
   try {
     process.env.APLIFY_DB_URL = `file:${halfPath}`;
     await db.ensureDb();
-    assert.equal(await setting("schema_version"), "3");
+    assert.equal(await setting("schema_version"), "5");
     assert.equal(await count("SELECT COUNT(*) AS n FROM businesses"), 0);
     assert.equal(await count("SELECT COUNT(*) AS n FROM email_verification_queue"), 0);
     assert.equal(await count("SELECT COUNT(*) AS n FROM leads"), 0);

@@ -176,6 +176,47 @@ export const CRAWL_PLACES: CrawlPlace[] = [
   { name: "Edinburgh", city: "Edinburgh", region: "Scotland", country: "United Kingdom", bbox: [55.89, -3.33, 56.01, -3.07] },
   { name: "Sheffield", city: "Sheffield", region: "England", country: "United Kingdom", bbox: [53.31, -1.57, 53.47, -1.34] },
   { name: "Nottingham", city: "Nottingham", region: "England", country: "United Kingdom", bbox: [52.89, -1.25, 53.02, -1.06] },
+  // Africa (outside Nigeria)
+  { name: "Cape Town", city: "Cape Town", region: "Western Cape", country: "South Africa", bbox: [-34.1, 18.3, -33.8, 18.7] },
+  { name: "Johannesburg", city: "Johannesburg", region: "Gauteng", country: "South Africa", bbox: [-26.35, 27.85, -26.0, 28.25] },
+  { name: "Nairobi", city: "Nairobi", region: "Nairobi", country: "Kenya", bbox: [-1.45, 36.65, -1.15, 37.0] },
+  { name: "Accra", city: "Accra", region: "Greater Accra", country: "Ghana", bbox: [5.45, -0.35, 5.75, 0.1] },
+  { name: "Cairo", city: "Cairo", region: "Cairo", country: "Egypt", bbox: [29.95, 31.15, 30.15, 31.4] },
+  // Europe
+  { name: "Berlin", city: "Berlin", region: "Berlin", country: "Germany", bbox: [52.35, 13.1, 52.68, 13.75] },
+  { name: "Munich", city: "Munich", region: "Bavaria", country: "Germany", bbox: [48.05, 11.35, 48.25, 11.75] },
+  { name: "Paris", city: "Paris", region: "Ile-de-France", country: "France", bbox: [48.75, 2.22, 48.95, 2.48] },
+  { name: "Lyon", city: "Lyon", region: "Auvergne-Rhone-Alpes", country: "France", bbox: [45.7, 4.75, 45.82, 4.95] },
+  { name: "Amsterdam", city: "Amsterdam", region: "North Holland", country: "Netherlands", bbox: [52.3, 4.75, 52.43, 5.02] },
+  { name: "Madrid", city: "Madrid", region: "Community of Madrid", country: "Spain", bbox: [40.33, -3.85, 40.55, -3.55] },
+  { name: "Barcelona", city: "Barcelona", region: "Catalonia", country: "Spain", bbox: [41.32, 2.05, 41.47, 2.25] },
+  { name: "Rome", city: "Rome", region: "Lazio", country: "Italy", bbox: [41.75, 12.35, 42.0, 12.65] },
+  { name: "Milan", city: "Milan", region: "Lombardy", country: "Italy", bbox: [45.4, 9.05, 45.55, 9.3] },
+  { name: "Lisbon", city: "Lisbon", region: "Lisbon", country: "Portugal", bbox: [38.67, -9.25, 38.8, -9.08] },
+  { name: "Dublin", city: "Dublin", region: "Leinster", country: "Ireland", bbox: [53.28, -6.4, 53.42, -6.1] },
+  // North America (outside US)
+  { name: "Toronto", city: "Toronto", region: "Ontario", country: "Canada", bbox: [43.58, -79.65, 43.85, -79.1] },
+  { name: "Vancouver", city: "Vancouver", region: "British Columbia", country: "Canada", bbox: [49.2, -123.25, 49.32, -122.98] },
+  { name: "Mexico City", city: "Mexico City", region: "Mexico City", country: "Mexico", bbox: [19.3, -99.3, 19.6, -98.95] },
+  // South America
+  { name: "Sao Paulo", city: "Sao Paulo", region: "Sao Paulo", country: "Brazil", bbox: [-23.75, -46.85, -23.45, -46.45] },
+  { name: "Rio de Janeiro", city: "Rio de Janeiro", region: "Rio de Janeiro", country: "Brazil", bbox: [-23.05, -43.8, -22.75, -43.15] },
+  { name: "Buenos Aires", city: "Buenos Aires", region: "Buenos Aires", country: "Argentina", bbox: [-34.72, -58.55, -34.5, -58.35] },
+  { name: "Bogota", city: "Bogota", region: "Bogota", country: "Colombia", bbox: [4.5, -74.2, 4.8, -73.95] },
+  { name: "Lima", city: "Lima", region: "Lima", country: "Peru", bbox: [-12.2, -77.15, -11.9, -76.9] },
+  { name: "Santiago", city: "Santiago", region: "Santiago Metropolitan", country: "Chile", bbox: [-33.65, -70.8, -33.35, -70.5] },
+  // Asia & Middle East
+  { name: "Mumbai", city: "Mumbai", region: "Maharashtra", country: "India", bbox: [18.88, 72.75, 19.3, 73.05] },
+  { name: "New Delhi", city: "New Delhi", region: "Delhi", country: "India", bbox: [28.4, 76.85, 28.85, 77.4] },
+  { name: "Bengaluru", city: "Bengaluru", region: "Karnataka", country: "India", bbox: [12.8, 77.4, 13.15, 77.8] },
+  { name: "Singapore", city: "Singapore", region: "Singapore", country: "Singapore", bbox: [1.23, 103.62, 1.47, 103.99] },
+  { name: "Tokyo", city: "Tokyo", region: "Tokyo", country: "Japan", bbox: [35.5, 139.55, 35.85, 139.95] },
+  { name: "Seoul", city: "Seoul", region: "Seoul", country: "South Korea", bbox: [37.42, 126.75, 37.7, 127.2] },
+  { name: "Dubai", city: "Dubai", region: "Dubai", country: "United Arab Emirates", bbox: [25.0, 55.05, 25.3, 55.45] },
+  // Oceania
+  { name: "Sydney", city: "Sydney", region: "New South Wales", country: "Australia", bbox: [-34.0, 150.75, -33.65, 151.3] },
+  { name: "Melbourne", city: "Melbourne", region: "Victoria", country: "Australia", bbox: [-38.0, 144.7, -37.6, 145.2] },
+  { name: "Auckland", city: "Auckland", region: "Auckland", country: "New Zealand", bbox: [-37.05, 174.6, -36.7, 175.0] },
 ];
 
 /** Can free-text trade list. Every entry resolves through lib/osm/tags.ts. */

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { batch, nowIso, normalizeBusinessKey, query, type Statement } from "@/lib/db";
+import { batch, incrementSetting, nowIso, normalizeBusinessKey, query, type Statement } from "@/lib/db";
 import { normalizeEmailAddress } from "@/lib/verification/validate";
 import { normalizeTradeKey } from "@/lib/osm/tags";
 
@@ -148,6 +148,18 @@ export async function ingestCandidates(rows: DiscoveredCandidate[]): Promise<Ing
             WHEN excluded.website IS NOT NULL AND businesses.website_status = 'no_website' THEN NULL
             ELSE businesses.website_checked_at
           END,
+          enrichment_status = CASE
+            WHEN excluded.website IS NOT NULL AND excluded.website <> COALESCE(businesses.website, '') THEN 'pending'
+            ELSE businesses.enrichment_status
+          END,
+          enrichment_checked_at = CASE
+            WHEN excluded.website IS NOT NULL AND excluded.website <> COALESCE(businesses.website, '') THEN NULL
+            ELSE businesses.enrichment_checked_at
+          END,
+          site_pages_checked = CASE
+            WHEN excluded.website IS NOT NULL AND excluded.website <> COALESCE(businesses.website, '') THEN 0
+            ELSE businesses.site_pages_checked
+          END,
           discovery_job_id = COALESCE(excluded.discovery_job_id, businesses.discovery_job_id),
           updated_at = excluded.updated_at`,
         args: [
@@ -229,6 +241,9 @@ export async function ingestCandidates(rows: DiscoveredCandidate[]): Promise<Ing
     }
   }
 
+  if (summary.newBusinesses > 0) {
+    await incrementSetting("discovery_discovered_total", summary.newBusinesses);
+  }
   return summary;
 }
 

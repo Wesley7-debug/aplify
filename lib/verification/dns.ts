@@ -30,8 +30,10 @@ export interface DomainDnsResult {
   error: string | null;
 }
 
+export type DnsQueryType = "MX" | "A" | "AAAA" | "TXT" | "CNAME";
+
 export interface DnsResolver {
-  resolve(name: string, type: "MX" | "A" | "AAAA"): Promise<DohAnswer | null>;
+  resolve(name: string, type: DnsQueryType): Promise<DohAnswer | null>;
 }
 
 const DOH_PROVIDERS = [
@@ -47,7 +49,7 @@ interface RawDohResponse {
 }
 
 export const defaultDnsResolver: DnsResolver = {
-  async resolve(name: string, type: "MX" | "A" | "AAAA"): Promise<DohAnswer | null> {
+  async resolve(name: string, type: DnsQueryType): Promise<DohAnswer | null> {
     for (const provider of DOH_PROVIDERS) {
       try {
         const response = await fetch(provider(name, type), {

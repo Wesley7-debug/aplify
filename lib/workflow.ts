@@ -11,6 +11,16 @@ import type { CampaignRow, TemplateRow } from "@/lib/campaigns";
 import { getGmailPublicStatus, getGmailSyncStatus } from "@/lib/gmail";
 import { enqueueJob, type JobRow } from "@/lib/worker";
 import { getSuppressions } from "@/lib/suppressions";
+import { getAiCampaignsDashboard, type AiCampaignsDashboard } from "@/lib/ai-campaigns";
+import {
+  bulkDiscoveryStats,
+  getActiveBulkRun,
+  getBulkDiscoveryRuns,
+  type BulkDiscoveryRunRow,
+} from "@/lib/discovery/bulk";
+import { getProspectProgress, getSchedulerState } from "@/lib/autonomy";
+import { listNotifications, unreadNotificationCount, type NotificationRow } from "@/lib/notifications";
+import { getSenderHealth } from "@/lib/deliverability";
 
 /**
  * Daily workflow enqueueing and the dashboard aggregation used by /admin.
@@ -84,7 +94,14 @@ export interface DashboardData {
   counts: {
     businesses: { total: number; active: number; archived: number; noWebsite: number; hasWebsite: number; unverified: number };
     queue: { pending: number; qualified: number; rejected: number; total: number };
-    leads: { active: number; expired: number; total: number };
+    leads: {
+      active: number;
+      expired: number;
+      total: number;
+      byStatus: Record<string, number>;
+      byEmailStatus: Record<string, number>;
+      byOutreachStatus: Record<string, number>;
+    };
     outreach: {
       queued: number;
       sent: number;
@@ -93,12 +110,29 @@ export interface DashboardData {
       unsubscribed: number;
       failedPermanent: number;
       total: number;
+      repliesByClassification: Record<string, number>;
     };
     messages: { queued: number; retry: number; sending: number; sent: number; skipped: number; failedPermanent: number; total: number };
     suppressions: number;
   };
-  jobSummary: { pending: number; running: number; completed: number; failed: number };
+  prospects: Awaited<ReturnType<typeof getProspectProgress>>;
+  scheduler: Awaited<ReturnType<typeof getSchedulerState>>;
+  deliverability: Awaited<ReturnType<typeof getSenderHealth>>;
+  notifications: NotificationRow[];
+  unreadNotifications: number;
+  jobSummary: { pending: number; running: number; paused: number; cancelled: number; completed: number; failed: number };
   jobs: JobRow[];
+  discovery: {
+    totalDiscovered: number;
+    byCountry: Array<{ country: string; businesses: number; leads: number }>;
+    byIndustry: Array<{ tradeKey: string; businesses: number }>;
+    runs: BulkDiscoveryRunRow[];
+    activeRun: BulkDiscoveryRunRow | null;
+    lastSuccessfulDiscovery: JobRow | null;
+    lastSuccessfulVerification: JobRow | null;
+    lastSuccessfulWebsiteQualification: JobRow | null;
+  };
+  aiCampaigns: AiCampaignsDashboard;
   jobEvents: Array<{
     id: number;
     job_id: string | null;
@@ -122,6 +156,17 @@ export interface DashboardData {
     status: string;
     qualified_at: string;
     expires_at: string;
+    email_status: string;
+    qualification_score: number;
+    verification_provider: string | null;
+    verification_outcome: string | null;
+    verified_at: string | null;
+    verification_expires_at: string | null;
+    outreach_status: string;
+    reply_classification: string | null;
+    source_url: string | null;
+    notes: string | null;
+    assigned_campaign_id: string | null;
     business_name: string;
     category: string | null;
     trade_key: string | null;
@@ -141,6 +186,9 @@ export interface DashboardData {
     stage2_status: string;
     stage2_result: string | null;
     final_status: string;
+    email_status: string;
+    verification_provider: string | null;
+    verification_outcome: string | null;
     rejection_reason: string | null;
     attempts: number;
     stage2_attempts: number;
@@ -170,6 +218,8 @@ export interface DashboardData {
     business_id: string | null;
     campaign_id: string | null;
     status: string;
+    reply_classification: string | null;
+    reply_excerpt: string | null;
     subject: string | null;
     error: string | null;
     sent_at: string | null;
@@ -217,6 +267,9 @@ export async function getDashboardData(): Promise<DashboardData> {
     suppressionCount,
     jobCounts,
     jobs,
+    lastSuccessfulDiscoveryRows,
+    lastSuccessfulVerificationRows,
+    lastSuccessfulWebsiteRows,
     jobEvents,
     cronRuns,
     templates,
@@ -230,11 +283,24 @@ export async function getDashboardData(): Promise<DashboardData> {
     outreachMessages,
     suppressions,
     settings,
+    aiCampaigns,
+    discoveryStats,
+    discoveryRuns,
+    activeBulkRun,
     automationState,
     allowance,
     safety,
     gmailStatus,
     gmailSync,
+    leadStatusCounts,
+    leadEmailStatusCounts,
+    leadOutreachStatusCounts,
+    replyClassificationCounts,
+    prospects,
+    scheduler,
+    deliverability,
+    notifications,
+    unreadNotifications,
   ] = await Promise.all([
     query<{ total: number; active: number; archived: number; no_website: number; has_website: number; unverified: number }>(
       `SELECT COUNT(*) AS total,
@@ -260,6 +326,15 @@ export async function getDashboardData(): Promise<DashboardData> {
     query<{ n: number }>("SELECT COUNT(*) AS n FROM suppressions"),
     query<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"),
     query<JobRow>("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 40"),
+    query<JobRow>(
+      "SELECT * FROM jobs WHERE type = 'discovery' AND status = 'completed' ORDER BY finished_at DESC, updated_at DESC LIMIT 1",
+    ),
+    query<JobRow>(
+      "SELECT * FROM jobs WHERE type = 'verification' AND status = 'completed' ORDER BY finished_at DESC, updated_at DESC LIMIT 1",
+    ),
+    query<JobRow>(
+      "SELECT * FROM jobs WHERE type = 'website_qualification' AND status = 'completed' ORDER BY finished_at DESC, updated_at DESC LIMIT 1",
+    ),
     query<{
       id: number;
       job_id: string | null;
@@ -288,6 +363,11 @@ export async function getDashboardData(): Promise<DashboardData> {
     query<DashboardData["leads"][number]>(
       `SELECT l.id, l.business_id, l.email, l.email_source, l.confidence, l.verification_method,
               l.status, l.qualified_at, l.expires_at,
+              COALESCE(NULLIF(l.email_status, ''), 'unknown') AS email_status,
+              l.qualification_score, l.verification_provider, l.verification_outcome,
+              l.verified_at, l.verification_expires_at,
+              COALESCE(NULLIF(l.outreach_status, ''), 'not_contacted') AS outreach_status,
+              l.reply_classification, l.source_url, l.research_notes AS notes, l.assigned_campaign_id,
               COALESCE(NULLIF(l.business_name, ''), b.name, '') AS business_name,
               COALESCE(l.category, b.category) AS category,
               COALESCE(l.trade_key, b.trade_key) AS trade_key,
@@ -300,7 +380,10 @@ export async function getDashboardData(): Promise<DashboardData> {
     ),
     query<DashboardData["queue"][number]>(
       `SELECT q.id, q.email, q.business_id, q.stage1_status, q.stage1_result, q.stage2_status,
-              q.stage2_result, q.final_status, q.rejection_reason, q.attempts, q.stage2_attempts,
+              q.stage2_result, q.final_status,
+              COALESCE(NULLIF(q.email_status, ''), 'pending') AS email_status,
+              q.verification_provider, q.verification_outcome,
+              q.rejection_reason, q.attempts, q.stage2_attempts,
               q.next_attempt_at, q.last_error, q.created_at, q.updated_at,
               COALESCE(b.name, '') AS business_name, b.city, b.country,
               COALESCE(b.website_status, 'unverified') AS website_status, b.website_evidence
@@ -313,7 +396,8 @@ export async function getDashboardData(): Promise<DashboardData> {
        FROM verification_rejections ORDER BY id DESC LIMIT 100`,
     ),
     query<DashboardData["outreachHistory"][number]>(
-      `SELECT h.id, h.email, h.business_key, h.business_id, h.campaign_id, h.status, h.subject,
+      `SELECT h.id, h.email, h.business_key, h.business_id, h.campaign_id, h.status,
+              h.reply_classification, h.reply_excerpt, h.subject,
               h.error, h.sent_at, h.replied_at, h.bounced_at, h.created_at,
               COALESCE(NULLIF(h.business_name, ''), b.name) AS business_name
        FROM outreach_history h LEFT JOIN businesses b ON b.id = h.business_id
@@ -326,12 +410,44 @@ export async function getDashboardData(): Promise<DashboardData> {
     ),
     getSuppressions(150),
     getAllSettings(),
+    getAiCampaignsDashboard(dayKey()),
+    bulkDiscoveryStats(),
+    getBulkDiscoveryRuns(25),
+    getActiveBulkRun(),
     getAutomationState(),
     getDailySendAllowance(),
     getSendingSafetyMetrics(30),
     getGmailPublicStatus(),
     getGmailSyncStatus(),
+    query<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM leads GROUP BY status"),
+    query<{ email_status: string; n: number }>(
+      "SELECT COALESCE(NULLIF(email_status, ''), 'unknown') AS email_status, COUNT(*) AS n FROM leads GROUP BY email_status",
+    ),
+    query<{ outreach_status: string; n: number }>(
+      "SELECT COALESCE(NULLIF(outreach_status, ''), 'not_contacted') AS outreach_status, COUNT(*) AS n FROM leads GROUP BY outreach_status",
+    ),
+    query<{ classification: string; n: number }>(
+      `SELECT COALESCE(NULLIF(reply_classification, ''), 'other') AS classification, COUNT(*) AS n
+       FROM outreach_history WHERE replied_at IS NOT NULL GROUP BY reply_classification`,
+    ),
+    getProspectProgress(),
+    getSchedulerState(),
+    getSenderHealth(),
+    listNotifications(30),
+    unreadNotificationCount(),
   ]);
+
+  const leadStatusByKey = countMap(leadStatusCounts, "status");
+  const leadEmailByKey: Record<string, number> = {};
+  for (const row of leadEmailStatusCounts) leadEmailByKey[row.email_status || "unknown"] = Number(row.n ?? 0);
+  const leadOutreachByKey: Record<string, number> = {};
+  for (const row of leadOutreachStatusCounts) {
+    leadOutreachByKey[row.outreach_status || "not_contacted"] = Number(row.n ?? 0);
+  }
+  const repliesByClassification: Record<string, number> = {};
+  for (const row of replyClassificationCounts) {
+    repliesByClassification[row.classification || "other"] = Number(row.n ?? 0);
+  }
 
   const templateNames = new Map(templates.map((template) => [template.id, template.name]));
   const campaignStatusCounts = new Map<string, Record<string, number>>();
@@ -376,6 +492,9 @@ export async function getDashboardData(): Promise<DashboardData> {
         active: Number(leadRow?.active ?? 0),
         expired: Number(leadRow?.expired ?? 0),
         total: Number(leadRow?.total ?? 0),
+        byStatus: leadStatusByKey,
+        byEmailStatus: leadEmailByKey,
+        byOutreachStatus: leadOutreachByKey,
       },
       outreach: {
         queued: Number(historyByStatus.queued ?? 0),
@@ -385,6 +504,7 @@ export async function getDashboardData(): Promise<DashboardData> {
         unsubscribed: Number(historyByStatus.unsubscribed ?? 0),
         failedPermanent: Number(historyByStatus.failed_permanent ?? 0),
         total: Object.values(historyByStatus).reduce((a, b) => a + b, 0),
+        repliesByClassification,
       },
       messages: {
         queued: Number(messagesByStatus.queued ?? 0),
@@ -397,13 +517,31 @@ export async function getDashboardData(): Promise<DashboardData> {
       },
       suppressions: Number(suppressionCount[0]?.n ?? 0),
     },
+    prospects,
+    scheduler,
+    deliverability,
+    notifications,
+    unreadNotifications,
     jobSummary: {
       pending: Number(jobsByStatus.pending ?? 0),
       running: Number(jobsByStatus.running ?? 0),
+      paused: Number(jobsByStatus.paused ?? 0),
+      cancelled: Number(jobsByStatus.cancelled ?? 0),
       completed: Number(jobsByStatus.completed ?? 0),
       failed: Number(jobsByStatus.failed ?? 0),
     },
     jobs,
+    discovery: {
+      totalDiscovered: discoveryStats.totalDiscovered,
+      byCountry: discoveryStats.byCountry,
+      byIndustry: discoveryStats.byIndustry,
+      runs: discoveryRuns,
+      activeRun: activeBulkRun,
+      lastSuccessfulDiscovery: lastSuccessfulDiscoveryRows[0] ?? null,
+      lastSuccessfulVerification: lastSuccessfulVerificationRows[0] ?? null,
+      lastSuccessfulWebsiteQualification: lastSuccessfulWebsiteRows[0] ?? null,
+    },
+    aiCampaigns,
     jobEvents,
     cronRuns,
     settings,

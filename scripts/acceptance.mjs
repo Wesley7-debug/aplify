@@ -168,6 +168,12 @@ async function main() {
     assert(!("redirectUri" in dashboardData.gmail), "Legacy OAuth fields are still exposed.");
     assert(Array.isArray(dashboardData?.recentRejections), "Rejection summaries are missing.");
     assert(dashboardData?.counts?.leads?.active === 0, "Fresh reset should have zero qualified leads.");
+    assert(dashboardData?.discovery?.totalDiscovered === 0, "Fresh reset should have zero discovered businesses.");
+    assert(dashboardData?.aiCampaigns?.autopilot === false, "Fresh reset should use manual AI approval mode.");
+    assert(dashboardData?.aiCampaigns?.notes === "", "Fresh reset should have empty reusable AI notes.");
+    assert(dashboardData?.aiCampaigns?.status?.fallbackAvailable === true, "AI template fallback status is missing.");
+    assert(!("apiKey" in (dashboardData?.aiCampaigns?.status ?? {})), "AI status leaked an API key field.");
+    assert(!("api_key" in (dashboardData?.aiCampaigns?.status ?? {})), "AI status leaked an API key field.");
     const adminHtml = await (await expectStatus(`${base}/admin`, 200, { headers: adminHeaders })).text();
     assert(adminHtml.includes("Aplify"), "Admin page HTML did not render.");
     await expectStatus(`${base}/api/health`, 200, { headers: adminHeaders });

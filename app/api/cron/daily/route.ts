@@ -1,8 +1,8 @@
 import { after, connection } from "next/server";
 import { authorizeCron } from "@/lib/cron-auth";
 import { dayKey } from "@/lib/automation";
-import { ensureDailyWorkflow, recordCronRun } from "@/lib/workflow";
-import { processDueJobs } from "@/lib/worker";
+import { recordCronRun } from "@/lib/workflow";
+import { ensureAutomationCycle, processDueJobs } from "@/lib/worker";
 
 export const maxDuration = 60;
 
@@ -17,11 +17,12 @@ async function handle(request: Request): Promise<Response> {
 
   try {
     const day = dayKey();
-    const { job, created } = await ensureDailyWorkflow(day, "cron");
+    const { job, created, cycleKey } = await ensureAutomationCycle("cron");
     await recordCronRun(day, "cron", created ? "enqueued" : "deduped", {
       jobId: job.id,
       jobType: job.type,
       jobStatus: job.status,
+      cycleKey,
       created,
       triggeredAt: new Date().toISOString(),
     });
@@ -46,19 +47,20 @@ async function handle(request: Request): Promise<Response> {
       {
         ok: true,
         day,
+        cycleKey,
         jobId: job.id,
         created,
         deduped: !created,
         status: job.status,
         message: created
-          ? "Daily workflow enqueued. Background processing resumes automatically."
-          : "Daily workflow already exists for today; returned the existing job.",
+          ? "Automation cycle enqueued. Background processing resumes automatically."
+          : "This automation cycle already exists; returned the existing job.",
       },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
     return Response.json(
-      { ok: false, error: { message: error instanceof Error ? error.message : "Could not enqueue daily workflow." } },
+      { ok: false, error: { message: error instanceof Error ? error.message : "Could not enqueue automation cycle." } },
       { status: 500, headers: { "Cache-Control": "no-store" } },
     );
   }

@@ -7,7 +7,8 @@ export type SuppressionReason =
   | "manual"
   | "complaint"
   | "hard_bounce"
-  | "permanent_send_failure";
+  | "permanent_send_failure"
+  | "invalid_email";
 
 export interface SuppressInput {
   email: string;
@@ -116,6 +117,19 @@ export async function suppressEmail(input: SuppressInput): Promise<SuppressResul
             SET status = 'skipped', error = 'recipient suppressed', updated_at = ?
             WHERE email = ? AND status IN ('queued', 'retry')`,
       args: [now, email],
+    });
+  } else if (input.reason === "invalid_email") {
+    // Keep the invalid lead row for audit/status reporting, but stop all
+    // queued outreach and reject any staging rows with the same address.
+    statements.push({
+      sql: `UPDATE outreach_messages
+            SET status = 'skipped', error = 'recipient email failed verification', updated_at = ?
+            WHERE email = ? AND status IN ('queued', 'retry')`,
+      args: [now, email],
+    });
+    statements.push({
+      sql: "DELETE FROM email_verification_queue WHERE email = ? AND final_status = 'pending'",
+      args: [email],
     });
   }
 

@@ -37,7 +37,7 @@ interface Adapter {
   close(): Promise<void>;
 }
 
-const SCHEMA_VERSION = "3";
+const SCHEMA_VERSION = "5";
 
 const BUSINESSES_TABLE = `CREATE TABLE IF NOT EXISTS businesses (
   id TEXT PRIMARY KEY,
@@ -59,6 +59,10 @@ const BUSINESSES_TABLE = `CREATE TABLE IF NOT EXISTS businesses (
   website_status TEXT NOT NULL DEFAULT 'unverified',
   website_evidence TEXT,
   website_checked_at TEXT,
+  enrichment_status TEXT NOT NULL DEFAULT 'pending',
+  enrichment_checked_at TEXT,
+  enrichment_error TEXT,
+  site_pages_checked INTEGER NOT NULL DEFAULT 0,
   discovery_job_id TEXT,
   discovered_at TEXT NOT NULL,
   qualified_at TEXT,
@@ -88,6 +92,10 @@ const TABLES: string[] = [
     stage2_result TEXT,
     stage2_at TEXT,
     final_status TEXT NOT NULL DEFAULT 'pending',
+    email_status TEXT NOT NULL DEFAULT 'pending',
+    verification_provider TEXT,
+    verification_outcome TEXT,
+    verified_at TEXT,
     rejection_reason TEXT,
     priority INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -127,6 +135,22 @@ const TABLES: string[] = [
     website TEXT,
     website_status TEXT NOT NULL DEFAULT 'no_website',
     website_evidence TEXT,
+    email_status TEXT NOT NULL DEFAULT 'unknown',
+    qualification_score INTEGER NOT NULL DEFAULT 0,
+    assigned_campaign_id TEXT,
+    outreach_status TEXT NOT NULL DEFAULT 'not_contacted',
+    last_contacted_at TEXT,
+    reply_status TEXT,
+    reply_classification TEXT,
+    reply_at TEXT,
+    opted_out_at TEXT,
+    bounced_at TEXT,
+    verification_provider TEXT,
+    verification_outcome TEXT,
+    verified_at TEXT,
+    verification_expires_at TEXT,
+    research_notes TEXT,
+    last_researched_at TEXT,
     status TEXT NOT NULL DEFAULT 'active',
     qualified_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
@@ -137,6 +161,9 @@ const TABLES: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS leads_status_ix ON leads(status, expires_at)`,
   `CREATE INDEX IF NOT EXISTS leads_business_key_ix ON leads(business_key)`,
+  `CREATE INDEX IF NOT EXISTS leads_qualification_ix ON leads(status, email_status, qualification_score, qualified_at)`,
+  `CREATE INDEX IF NOT EXISTS leads_campaign_ix ON leads(assigned_campaign_id, outreach_status)`,
+  `CREATE INDEX IF NOT EXISTS leads_verification_expiry_ix ON leads(verification_expires_at, status)`,
 
   `CREATE TABLE IF NOT EXISTS outreach_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,6 +178,8 @@ const TABLES: string[] = [
     status TEXT NOT NULL DEFAULT 'queued',
     subject TEXT,
     error TEXT,
+    reply_classification TEXT,
+    reply_excerpt TEXT,
     sent_at TEXT,
     replied_at TEXT,
     bounced_at TEXT,
@@ -161,6 +190,21 @@ const TABLES: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS outreach_history_business_ix ON outreach_history(business_key)`,
   `CREATE INDEX IF NOT EXISTS outreach_history_message_ix ON outreach_history(message_id)`,
+  `CREATE INDEX IF NOT EXISTS outreach_history_reply_ix ON outreach_history(status, reply_classification, replied_at)`,
+
+  `CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    dedupe_key TEXT,
+    data TEXT,
+    read_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS notifications_dedupe_uq ON notifications(dedupe_key) WHERE dedupe_key IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS notifications_created_ix ON notifications(created_at DESC, id DESC)`,
 
   `CREATE TABLE IF NOT EXISTS suppressions (
     email TEXT PRIMARY KEY,
@@ -189,6 +233,7 @@ const TABLES: string[] = [
     status TEXT NOT NULL DEFAULT 'active',
     template_id TEXT,
     daily_limit INTEGER,
+    qualification_mode TEXT NOT NULL DEFAULT 'no_website',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
@@ -242,6 +287,10 @@ const TABLES: string[] = [
     stage INTEGER,
     reason TEXT NOT NULL,
     detail TEXT,
+    email_status TEXT,
+    verification_provider TEXT,
+    verification_outcome TEXT,
+    checked_at TEXT,
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS verification_rejections_created_ix ON verification_rejections(created_at, id)`,
@@ -295,6 +344,50 @@ const TABLES: string[] = [
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
+
+  `CREATE TABLE IF NOT EXISTS ai_settings (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'gemini',
+    model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+    api_key_enc TEXT,
+    base_url TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS discovery_runs (
+    id TEXT PRIMARY KEY,
+    country TEXT NOT NULL,
+    country_code TEXT NOT NULL,
+    city TEXT,
+    industry TEXT,
+    target INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'auto',
+    status TEXT NOT NULL DEFAULT 'pending',
+    job_id TEXT,
+    discovered INTEGER NOT NULL DEFAULT 0,
+    new_businesses INTEGER NOT NULL DEFAULT 0,
+    emails_staged INTEGER NOT NULL DEFAULT 0,
+    queries INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0,
+    cursor TEXT,
+    last_error TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS discovery_runs_created_ix ON discovery_runs(created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS scheduler_cycles (
+    cycle_key TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'running',
+    triggered_by TEXT,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    summary TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS scheduler_cycles_started_ix ON scheduler_cycles(started_at DESC)`,
 ];
 
 function nowIso(): string {
@@ -529,7 +622,78 @@ async function createSchema(): Promise<void> {
   await addColumnIfMissing("leads", "website_evidence", "TEXT");
   await addColumnIfMissing("outreach_history", "business_name", "TEXT");
 
+  // Autonomous prospecting fields must exist before the V5 indexes in TABLES
+  // are created on upgraded (existing) databases.
+  await addColumnIfMissing("businesses", "enrichment_status", "TEXT NOT NULL DEFAULT 'pending'");
+  await addColumnIfMissing("businesses", "enrichment_checked_at", "TEXT");
+  await addColumnIfMissing("businesses", "enrichment_error", "TEXT");
+  await addColumnIfMissing("businesses", "site_pages_checked", "INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing("email_verification_queue", "email_status", "TEXT NOT NULL DEFAULT 'pending'");
+  await addColumnIfMissing("email_verification_queue", "verification_provider", "TEXT");
+  await addColumnIfMissing("email_verification_queue", "verification_outcome", "TEXT");
+  await addColumnIfMissing("email_verification_queue", "verified_at", "TEXT");
+  await addColumnIfMissing("leads", "email_status", "TEXT NOT NULL DEFAULT 'unknown'");
+  await addColumnIfMissing("leads", "qualification_score", "INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing("leads", "assigned_campaign_id", "TEXT");
+  await addColumnIfMissing("leads", "outreach_status", "TEXT NOT NULL DEFAULT 'not_contacted'");
+  await addColumnIfMissing("leads", "last_contacted_at", "TEXT");
+  await addColumnIfMissing("leads", "reply_status", "TEXT");
+  await addColumnIfMissing("leads", "reply_classification", "TEXT");
+  await addColumnIfMissing("leads", "reply_at", "TEXT");
+  await addColumnIfMissing("leads", "opted_out_at", "TEXT");
+  await addColumnIfMissing("leads", "bounced_at", "TEXT");
+  await addColumnIfMissing("leads", "verification_provider", "TEXT");
+  await addColumnIfMissing("leads", "verification_outcome", "TEXT");
+  await addColumnIfMissing("leads", "verified_at", "TEXT");
+  await addColumnIfMissing("leads", "verification_expires_at", "TEXT");
+  await addColumnIfMissing("leads", "research_notes", "TEXT");
+  await addColumnIfMissing("leads", "last_researched_at", "TEXT");
+  await addColumnIfMissing("outreach_history", "reply_classification", "TEXT");
+  await addColumnIfMissing("outreach_history", "reply_excerpt", "TEXT");
+
   await db().batch(TABLES.map((sql) => ({ sql, args: [] })));
+
+  // AI campaign metadata (additive migration for existing V3 databases).
+  await addColumnIfMissing("campaigns", "kind", "TEXT NOT NULL DEFAULT 'manual'");
+  await addColumnIfMissing("campaigns", "target_country", "TEXT");
+  await addColumnIfMissing("campaigns", "target_city", "TEXT");
+  await addColumnIfMissing("campaigns", "target_industry", "TEXT");
+  await addColumnIfMissing("campaigns", "generation_day", "TEXT");
+  await addColumnIfMissing("campaigns", "generation_key", "TEXT");
+  await addColumnIfMissing("campaigns", "ai_provider", "TEXT");
+  await addColumnIfMissing("campaigns", "ai_model", "TEXT");
+  await addColumnIfMissing("campaigns", "generation_source", "TEXT");
+  await addColumnIfMissing("campaigns", "generation_warning", "TEXT");
+  await addColumnIfMissing("campaigns", "approved_at", "TEXT");
+  await addColumnIfMissing("campaigns", "approved_by", "TEXT");
+  await addColumnIfMissing("campaigns", "qualification_mode", "TEXT NOT NULL DEFAULT 'no_website'");
+
+  // Remaining additive migrations for tables created by TABLES above.
+  await addColumnIfMissing("verification_rejections", "email_status", "TEXT");
+  await addColumnIfMissing("verification_rejections", "verification_provider", "TEXT");
+  await addColumnIfMissing("verification_rejections", "verification_outcome", "TEXT");
+  await addColumnIfMissing("verification_rejections", "checked_at", "TEXT");
+  // Backfill leads created before explicit email statuses existed: those were
+  // dual-stage verified and are migrated as valid until their expiry.
+  await db().run(
+    `UPDATE leads SET
+       email_status = CASE WHEN email_status = 'unknown' THEN 'valid' ELSE email_status END,
+       verified_at = COALESCE(verified_at, qualified_at),
+       verification_expires_at = COALESCE(verification_expires_at, expires_at),
+       qualification_score = CASE WHEN qualification_score = 0 THEN 80 ELSE qualification_score END,
+       verification_provider = COALESCE(verification_provider, 'builtin')
+     WHERE verification_method = 'dns_mx+smtp_rcpt' AND email_status = 'unknown'`,
+  );
+  await db().batch([
+    { sql: "CREATE UNIQUE INDEX IF NOT EXISTS campaigns_generation_key_uq ON campaigns(generation_key) WHERE generation_key IS NOT NULL", args: [] },
+    { sql: "CREATE INDEX IF NOT EXISTS campaigns_kind_day_ix ON campaigns(kind, generation_day)", args: [] },
+    { sql: "CREATE INDEX IF NOT EXISTS businesses_enrichment_ix ON businesses(website_status, enrichment_status, created_at)", args: [] },
+    { sql: "CREATE INDEX IF NOT EXISTS leads_qualification_ix ON leads(status, email_status, qualification_score, qualified_at)", args: [] },
+    { sql: "CREATE INDEX IF NOT EXISTS leads_campaign_ix ON leads(assigned_campaign_id, outreach_status)", args: [] },
+    { sql: "CREATE INDEX IF NOT EXISTS leads_verification_expiry_ix ON leads(verification_expires_at, status)", args: [] },
+    { sql: "CREATE INDEX IF NOT EXISTS outreach_history_reply_ix ON outreach_history(status, reply_classification, replied_at)", args: [] },
+    { sql: "CREATE UNIQUE INDEX IF NOT EXISTS notifications_dedupe_uq ON notifications(dedupe_key) WHERE dedupe_key IS NOT NULL", args: [] },
+  ]);
 
   const now = nowIso();
   const defaults: Array<[string, string]> = [
@@ -537,6 +701,8 @@ async function createSchema(): Promise<void> {
     ["automation_paused", "false"],
     ["daily_send_limit", "15"],
     ["max_daily_send_limit", "50"],
+    ["hourly_send_limit", "5"],
+    ["max_emails_per_prospect", "1"],
     ["send_ramp_enabled", "false"],
     ["ramp_current_limit", "15"],
     ["ramp_last_increase_date", ""],
@@ -544,8 +710,14 @@ async function createSchema(): Promise<void> {
     ["verification_concurrency", "4"],
     ["discovery_max_records", "120"],
     ["discovery_query_budget", "4"],
+    ["discovery_enabled", "true"],
+    ["sending_enabled", "true"],
     ["campaign_daily_queue_target", "60"],
     ["verification_min_score", "0"],
+    ["qualification_mode", "no_website"],
+    ["qualification_min_score", "50"],
+    ["verification_expiry_days", "30"],
+    ["verification_provider", "builtin"],
     ["bounce_pause_threshold", "0.05"],
     ["bounce_min_sample", "20"],
     ["verification_smtp_enabled", "true"],
@@ -557,14 +729,50 @@ async function createSchema(): Promise<void> {
     ["overture_offset", "0"],
     ["retention_days", "20"],
     ["sender_name", ""],
+    ["ai_autopilot", "false"],
+    ["ai_target_country", "Nigeria"],
+    ["ai_target_city", ""],
+    ["ai_target_industry", "Restaurants"],
+    ["ai_notes", ""],
+    ["ai_campaign_goal", "Start a genuine conversation and invite a short reply if the service is relevant."],
+    [
+      "ai_campaign_constraints",
+      "No fabricated claims, no pressure, concise, accurate sender identity, and a clear opt-out.",
+    ],
+    ["discovery_discovered_total", "0"],
+    ["prospect_target", "1000"],
+    ["prospect_milestone_1000_reached_at", ""],
+    ["automation_cycle_hours", "12"],
+    ["automation_window_minutes", "150"],
+    ["last_cycle_key", ""],
+    ["last_cycle_started_at", ""],
+    ["last_cycle_completed_at", ""],
+    ["last_cycle_status", ""],
+    ["consecutive_schedule_failures", "0"],
+    ["last_schedule_failure_at", ""],
+    ["last_schedule_success_at", ""],
+    ["deliverability_guard_enabled", "true"],
+    ["deliverability_last_check_at", ""],
+    ["sender_spf_status", "unknown"],
+    ["sender_dkim_status", "unknown"],
+    ["sender_dmarc_status", "unknown"],
+    ["sender_health_risk", "unknown"],
+    ["sender_health_summary", ""],
     ["last_cron_at", ""],
     ["last_cron_day", ""],
     ["last_workflow_day", ""],
+    ["discovery_regions", JSON.stringify(["Africa", "Europe", "North America", "South America", "Asia", "Oceania"])],
+    ["discovery_country_codes", JSON.stringify(["NG", "US", "GB", "CA", "DE", "FR", "NL", "ES", "IT", "BR", "MX", "IN", "SG", "AU", "ZA", "KE", "GH", "AE"])],
+    ["discovery_industries", JSON.stringify(["Restaurants", "Hotels", "Dentists", "Clinics", "Law firms", "Accountants", "Beauty salons", "Auto repair shops", "Gyms", "Travel agencies"])],
   ];
   const settingStatements: Statement[] = defaults.map(([key, value]) => ({
     sql: "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?,?,?)",
     args: [key, value, now],
   }));
+  settingStatements.push({
+    sql: "INSERT OR IGNORE INTO ai_settings (id, provider, model, api_key_enc, base_url, updated_at) VALUES ('default', 'gemini', 'gemini-2.5-flash', NULL, NULL, ?)",
+    args: [now],
+  });
   // Default configurable template and active campaign.
   settingStatements.push({
     sql: `INSERT OR IGNORE INTO email_templates (id, name, subject, body, active, created_at, updated_at)

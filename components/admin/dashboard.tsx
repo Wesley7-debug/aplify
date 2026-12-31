@@ -4,45 +4,74 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Bell,
   CheckCircle2,
+  FileText,
   History,
   Home,
   Loader2,
   LogOut,
   Mail,
+  Menu,
   Pause,
   Play,
   Plus,
   RefreshCw,
   Save,
-  Send,
+  Search,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Users,
+  X,
 } from "lucide-react";
 import type { DashboardData } from "@/lib/workflow";
+import type { AiCampaignPreview } from "@/lib/ai-campaigns";
 import type { JobRow } from "@/lib/worker";
+import { CRAWL_PLACES, CRAWL_TRADES } from "@/lib/crawler/config";
+import { COUNTRIES, REGIONS } from "@/lib/discovery/catalog";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 type Section =
   | "overview"
+  | "discovery"
   | "leads"
   | "verification"
-  | "campaigns"
+  | "ai_campaigns"
   | "gmail"
   | "history"
-  | "health";
+  | "health"
+  | "campaigns";
 
-const NAV: Array<{ id: Section; label: string; icon: typeof Home }> = [
-  { id: "overview", label: "Overview", icon: Home },
-  { id: "leads", label: "Leads", icon: Users },
-  { id: "verification", label: "Verification", icon: ShieldCheck },
-  { id: "campaigns", label: "Campaigns", icon: Send },
-  { id: "gmail", label: "Gmail Settings", icon: Mail },
-  { id: "history", label: "Outreach History", icon: History },
-  { id: "health", label: "System Health", icon: Activity },
+const NAV_GROUPS: Array<{ label: string; items: Array<{ id: Section; label: string; icon: typeof Home }> }> = [
+  {
+    label: "Workspace",
+    items: [
+      { id: "overview", label: "Overview", icon: Home },
+      { id: "discovery", label: "Discovery", icon: Search },
+      { id: "leads", label: "Qualified Leads", icon: Users },
+      { id: "verification", label: "Verification", icon: ShieldCheck },
+      { id: "ai_campaigns", label: "AI Campaigns", icon: Sparkles },
+    ],
+  },
+  {
+    label: "Operations",
+    items: [
+      { id: "gmail", label: "Gmail Settings", icon: Mail },
+      { id: "history", label: "Outreach History", icon: History },
+      { id: "health", label: "System Health", icon: Activity },
+    ],
+  },
+  {
+    label: "Advanced",
+    items: [{ id: "campaigns", label: "Manual Campaigns", icon: FileText }],
+  },
 ];
+
+const NAV = NAV_GROUPS.flatMap((group) => group.items);
+const ALL_COUNTRIES = COUNTRIES.map((country) => country.name);
+const LIST_SETTING_KEYS = new Set(["discovery_regions", "discovery_country_codes", "discovery_industries"]);
 
 const SETTING_KEYS = [
   "daily_send_limit",
@@ -50,12 +79,26 @@ const SETTING_KEYS = [
   "send_ramp_enabled",
   "ramp_current_limit",
   "send_delay_ms",
+  "hourly_send_limit",
+  "max_emails_per_prospect",
+  "sending_enabled",
+  "discovery_enabled",
+  "deliverability_guard_enabled",
   "verification_concurrency",
   "verification_smtp_enabled",
   "verification_smtp_timeout_ms",
   "verification_max_attempts",
+  "verification_expiry_days",
   "discovery_max_records",
   "discovery_query_budget",
+  "qualification_mode",
+  "qualification_min_score",
+  "prospect_target",
+  "discovery_regions",
+  "discovery_country_codes",
+  "discovery_industries",
+  "automation_cycle_hours",
+  "automation_window_minutes",
   "campaign_daily_queue_target",
   "bounce_pause_threshold",
   "bounce_min_sample",
@@ -64,14 +107,18 @@ const SETTING_KEYS = [
 ] as const;
 
 const JOB_ACTIONS: Array<{ type: string; label: string; help: string }> = [
-  { type: "discovery", label: "Discover businesses", help: "OSM rotation (+ optional local Overture slice)" },
+  { type: "automation_cycle", label: "Run automation cycle now", help: "Idempotent 12h cycle: discovery, enrichment, verification, campaigns, send, sync, cleanup" },
+  { type: "discovery", label: "Discover businesses", help: "Configured regions/countries/industries via OSM (+ optional local Overture slice)" },
+  { type: "website_enrichment", label: "Research contact pages", help: "Robots-aware official website contact research for public business emails" },
   { type: "website_qualification", label: "Qualify websites", help: "Check source websites before emails can qualify" },
-  { type: "verification", label: "Verify emails", help: "Stage 1 DNS + Stage 2 SMTP mailbox signals" },
-  { type: "campaign_generation", label: "Generate messages", help: "Turn qualified leads into scheduled messages" },
-  { type: "gmail_send", label: "Send due now", help: "Conservative paced sending within today's limit" },
-  { type: "gmail_sync", label: "Sync replies & bounces", help: "Read Gmail inbox for replies and DSN bounces" },
-  { type: "cleanup", label: "Run 20-day cleanup", help: "Delete/archive expired data; keep suppressions" },
-  { type: "daily_workflow", label: "Run full daily workflow", help: "Idempotent parent job for today's pipeline" },
+  { type: "verification", label: "Verify emails", help: "DNS/MX + SMTP or configured provider; explicit status and expiry" },
+  { type: "lead_reverification", label: "Re-verify stale leads", help: "Refresh verification metadata before stale leads are used" },
+  { type: "deliverability_check", label: "Check sender deliverability", help: "Inspect SPF/DKIM/DMARC and pause on elevated risk" },
+  { type: "campaign_generation", label: "Generate messages", help: "Turn verified qualified prospects into scheduled messages" },
+  { type: "gmail_send", label: "Send due now", help: "Conservative paced sending within today's/hourly limits" },
+  { type: "gmail_sync", label: "Sync replies & bounces", help: "Read Gmail inbox, classify replies, honor opt-outs" },
+  { type: "cleanup", label: "Run retention cleanup", help: "Delete expired staging data; never delete sent mail, replies, opt-outs or audit records" },
+  { type: "daily_workflow", label: "Run legacy daily workflow", help: "Idempotent parent job for today's original pipeline" },
 ];
 
 const INPUT =
@@ -98,6 +145,7 @@ interface CampaignForm {
   templateId: string;
   dailyLimit: string;
   status: string;
+  qualificationMode: string;
 }
 
 function fmtDate(value: string | null | undefined): string {
@@ -261,8 +309,34 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
     templateId: "default",
     dailyLimit: "",
     status: "active",
+    qualificationMode: initialData?.settings.qualification_mode === "any_legitimate" ? "any_legitimate" : "no_website",
   });
   const [suppressionForm, setSuppressionForm] = useState({ email: "", reason: "manual", note: "" });
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [bulkForm, setBulkForm] = useState({
+    country: "Nigeria",
+    city: "",
+    industry: "",
+    target: "20000",
+    source: "auto",
+  });
+  const [aiForm, setAiForm] = useState(() => {
+    const ai = initialData?.aiCampaigns;
+    return {
+      provider: ai?.status.provider === "template" ? "template" : "gemini",
+      model: ai?.status.model || "gemini-2.5-flash",
+      apiKey: "",
+      autopilot: ai?.autopilot ?? false,
+      targetCountry: ai?.target.country || "Nigeria",
+      targetCity: ai?.target.city ?? "",
+      targetIndustry: ai?.target.industry || "Restaurants",
+      notes: ai?.notes ?? "",
+      campaignGoal: initialData?.settings.ai_campaign_goal ?? "",
+      campaignConstraints: initialData?.settings.ai_campaign_constraints ?? "",
+    };
+  });
+  const [preview, setPreview] = useState<AiCampaignPreview | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const notify = useCallback((next: Toast) => {
@@ -345,7 +419,17 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
           throw new Error(payload?.error?.message ?? `Action failed (HTTP ${response.status}).`);
         }
         await refresh(true);
-        if (action.startsWith("trigger_") || action === "retry_job" || action === "run_worker") {
+        if (
+          action.startsWith("trigger_") ||
+          action.startsWith("start_") ||
+          action.startsWith("approve_") ||
+          action.startsWith("generate_") ||
+          action.startsWith("regenerate_") ||
+          action.startsWith("save_ai") ||
+          action.startsWith("set_ai") ||
+          action.endsWith("_job") ||
+          action === "run_worker"
+        ) {
           setTimeout(() => void refresh(true), 1800);
           setTimeout(() => void refresh(true), 4500);
         }
@@ -360,10 +444,29 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
     [notify, refresh],
   );
 
+  const listSettingText = (key: string): string => {
+    if (key in settingsEdits) return settingsEdits[key] ?? "";
+    const raw = data?.settings[key] ?? "";
+    if (!raw) return "";
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) return parsed.map(String).join(", ");
+    } catch {
+      // Stored as plain comma-separated text already.
+    }
+    return raw;
+  };
+
   const handleSaveSettings = async () => {
     const settings: Record<string, string> = {};
     for (const key of SETTING_KEYS) {
-      settings[key] = settingsEdits[key] ?? data?.settings[key] ?? "";
+      if (LIST_SETTING_KEYS.has(key)) {
+        const value = listSettingText(key).trim();
+        if (!value) continue;
+        settings[key] = value;
+      } else {
+        settings[key] = settingsEdits[key] ?? data?.settings[key] ?? "";
+      }
     }
     const payload = await act("save_settings", { settings });
     if (payload) {
@@ -398,6 +501,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
       templateId: campaignForm.templateId,
       dailyLimit: campaignForm.dailyLimit === "" ? null : Number(campaignForm.dailyLimit),
       status: campaignForm.status,
+      qualificationMode: campaignForm.qualificationMode,
     });
     if (payload) {
       const saved = payload.campaign as { id: string } | undefined;
@@ -455,6 +559,132 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
     }
   };
 
+  const handleStartBulk = async () => {
+    const payload = await act("start_bulk_discovery", {
+      country: bulkForm.country,
+      city: bulkForm.city || undefined,
+      industry: bulkForm.industry || undefined,
+      target: Number(bulkForm.target || 20000),
+      source: bulkForm.source,
+    });
+    if (payload) {
+      const deduped = Boolean(payload.deduped);
+      notify({
+        kind: "ok",
+        message: deduped
+          ? "A bulk discovery run is already active. Resume, pause or cancel it below."
+          : "Bulk discovery queued. The worker will ingest in persistent batches; verification can run alongside.",
+      });
+    }
+  };
+
+  const handleJobAction = async (action: "pause_job" | "resume_job" | "cancel_job", jobId: string) => {
+    const payload = await act(action, { jobId });
+    if (payload) {
+      notify({
+        kind: "ok",
+        message:
+          action === "pause_job"
+            ? "Job paused. Progress is saved."
+            : action === "resume_job"
+              ? "Job resumed and queued."
+              : "Job cancelled.",
+      });
+    }
+  };
+
+  const handleSaveAiSettings = async () => {
+    const payload = await act("save_ai_settings", {
+      provider: aiForm.provider,
+      model: aiForm.model,
+      apiKey: aiForm.apiKey.trim() || undefined,
+      autopilot: aiForm.autopilot,
+      targetCountry: aiForm.targetCountry,
+      targetCity: aiForm.targetCity,
+      targetIndustry: aiForm.targetIndustry,
+      notes: aiForm.notes,
+      campaignGoal: aiForm.campaignGoal,
+      campaignConstraints: aiForm.campaignConstraints,
+    });
+    if (payload) {
+      setAiForm((prev) => ({ ...prev, apiKey: "" }));
+      const approved = Boolean(payload.approvedTodayDraft);
+      notify({
+        kind: "ok",
+        message: `AI settings saved.${aiForm.autopilot ? " Autopilot is on; today's campaign will be generated and activated." : " Manual approval mode is on."}${approved ? " Today's draft was approved for autopilot." : ""}`,
+      });
+    }
+  };
+
+  const handleToggleAutopilot = async () => {
+    const next = !(data?.aiCampaigns.autopilot ?? false);
+    const payload = await act("save_ai_settings", { autopilot: next });
+    if (payload) {
+      setAiForm((prev) => ({ ...prev, autopilot: next }));
+      notify({
+        kind: "ok",
+        message: next
+          ? "Autopilot enabled. Daily campaigns generate and start sending automatically within the limits."
+          : "Autopilot disabled. New daily campaigns will wait for approval.",
+      });
+    }
+  };
+
+  const handleGenerateAi = async () => {
+    const payload = await act("generate_ai_campaign");
+    if (payload) {
+      const warning = typeof payload.warning === "string" ? payload.warning : null;
+      const created = Boolean(payload.created);
+      notify({
+        kind: "ok",
+        message: created
+          ? `Today's AI campaign was generated${payload.autopilot ? " and activated" : " as a draft for approval"}.${warning ? ` ${warning}` : ""}`
+          : `Today's campaign for this target already exists (no duplicate was created).${warning ? ` ${warning}` : ""}`,
+      });
+    }
+  };
+
+  const handlePreviewAi = async (campaignId?: string) => {
+    const payload = await act("preview_ai_campaign", campaignId ? { campaignId } : {});
+    if (payload?.preview) {
+      setPreview(payload.preview as AiCampaignPreview);
+      setShowPreview(true);
+    }
+  };
+
+  const handleApproveAi = async (campaignId: string) => {
+    const payload = await act("approve_ai_campaign", { campaignId });
+    if (payload) notify({ kind: "ok", message: "Campaign approved and queued for personalized message generation." });
+  };
+
+  const handleAiStatus = async (campaignId: string, status: "active" | "paused") => {
+    const payload = await act("set_ai_campaign_status", { campaignId, status });
+    if (payload) {
+      notify({
+        kind: "ok",
+        message:
+          status === "active"
+            ? "Campaign sending started. The existing send worker will pace messages within today's limits."
+            : "Campaign sending paused. Queued messages remain saved.",
+      });
+    }
+  };
+
+  const handleRegenerateAi = async (campaignId: string) => {
+    const payload = await act("regenerate_ai_campaign", { campaignId });
+    if (payload) {
+      const warning = typeof payload.warning === "string" ? payload.warning : null;
+      setShowPreview(false);
+      setPreview(null);
+      notify({ kind: "ok", message: `Template regenerated. Unsent queued messages will use the new copy.${warning ? ` ${warning}` : ""}` });
+    }
+  };
+
+  const handleClearAiKey = async () => {
+    const payload = await act("save_ai_settings", { clearApiKey: true });
+    if (payload) notify({ kind: "ok", message: "Saved Gemini API key removed. Campaigns fall back to the reusable template." });
+  };
+
   const gmailQueryMessage = useMemo(() => {
     if (!data) return null;
     if (!data.gmail.configured) return "Gmail is not connected. Add your Gmail address and 16-character App Password below.";
@@ -504,19 +734,101 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
   const paused = automation.paused;
   const sendLimit = automation.allowance.effectiveLimit;
   const sendWidth = sendLimit > 0 ? Math.min(100, Math.round((automation.allowance.sentToday / sendLimit) * 100)) : 0;
+  const activeBulk = data.discovery.activeRun;
+  const bulkPct = activeBulk ? Math.min(100, Math.round((activeBulk.discovered / Math.max(1, activeBulk.target)) * 100)) : 0;
+  const bulkCities = CRAWL_PLACES.filter((place) => place.country === bulkForm.country);
+  const aiData = data.aiCampaigns;
+  const todayAi = aiData.todayCampaign;
+  const previewToShow = preview ?? aiData.preview;
+  const manualCampaigns = data.campaigns.filter((campaign) => campaign.kind !== "ai");
 
   return (
     <div className="min-h-screen">
-      <header className="sticky top-0 z-20 border-b border-line bg-surface/95 backdrop-blur">
-        <div className="mx-auto flex max-w-[1500px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+      {sidebarOpen ? (
+        <button
+          type="button"
+          aria-label="Close navigation"
+          className="fixed inset-0 z-30 bg-ink/30 backdrop-blur-[1px] lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      ) : null}
+
+      <aside
+        className={cn(
+          "fixed inset-y-0 left-0 z-40 flex w-72 max-w-[85vw] flex-col border-r border-line bg-surface shadow-overlay transition-transform duration-200 lg:translate-x-0 lg:shadow-none",
+          sidebarOpen ? "translate-x-0" : "-translate-x-full",
+        )}
+      >
+        <div className="flex items-center justify-between border-b border-line px-4 py-4">
           <div className="flex items-center gap-3">
             <div className="grid size-9 place-items-center rounded-xl bg-accent-700 text-sm font-bold text-white">A</div>
             <div>
               <p className="text-sm font-semibold tracking-tight text-ink">Aplify</p>
-              <p className="text-[11px] text-ink-faint">Private automated prospecting · V3</p>
+              <p className="text-[11px] text-ink-faint">Private automated prospecting</p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded-lg text-ink-muted hover:bg-surface-sunken lg:hidden"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close navigation"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+
+        <nav className="scroll-slim flex-1 space-y-5 overflow-y-auto px-3 py-4">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.label}>
+              <p className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{group.label}</p>
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = section === item.id;
+                  const badge =
+                    item.id === "leads"
+                      ? counts.leads.active
+                      : item.id === "verification"
+                        ? counts.queue.pending
+                        : item.id === "history"
+                          ? counts.outreach.total
+                          : null;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => {
+                        setSection(item.id);
+                        setSidebarOpen(false);
+                      }}
+                      className={cn(
+                        "flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors",
+                        active ? "bg-accent-700 text-white shadow-card" : "text-ink-soft hover:bg-surface-sunken hover:text-ink",
+                      )}
+                    >
+                      <Icon className="size-4 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      {badge !== null && badge > 0 ? (
+                        <span
+                          className={cn(
+                            "rounded-full px-1.5 py-0.5 text-[10px]",
+                            active ? "bg-white/20 text-white" : "bg-surface-sunken text-ink-muted",
+                          )}
+                        >
+                          {badge.toLocaleString()}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </nav>
+
+        <div className="space-y-2 border-t border-line px-4 py-4">
+          <div className="flex items-center justify-between gap-2">
             <span
               className={cn(
                 "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium",
@@ -526,133 +838,241 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
               <span className={cn("size-1.5 rounded-full", paused ? "bg-danger-600" : "bg-positive-600")} />
               {paused ? "Automation paused" : "Automation active"}
             </span>
-            <Button size="sm" variant="ghost" onClick={() => void refresh()} loading={refreshing} icon={<RefreshCw className="size-3.5" />}>
-              Refresh
-            </Button>
-            {paused ? (
-              <Button
-                size="sm"
-                variant="primary"
-                loading={busy === "resume"}
-                onClick={async () => {
-                  const result = await act("resume");
-                  if (result) notify({ kind: "ok", message: "Automation resumed. Sending will respect the daily limit and ramp." });
-                }}
-                icon={<Play className="size-3.5" />}
-              >
-                Resume
-              </Button>
-            ) : (
-              <Button
-                size="sm"
-                variant="secondary"
-                loading={busy === "pause"}
-                onClick={async () => {
-                  const result = await act("pause", { reason: "Paused manually by owner" });
-                  if (result) notify({ kind: "ok", message: "Automation paused. No messages will be sent or generated." });
-                }}
-                icon={<Pause className="size-3.5" />}
-              >
-                Pause
-              </Button>
-            )}
-            <form action="/api/admin/logout" method="post">
-              <Button type="submit" size="sm" variant="ghost" icon={<LogOut className="size-3.5" />}>
-                Sign out
-              </Button>
-            </form>
           </div>
+          <p className="text-[10px] leading-relaxed text-ink-faint">
+            Worker {fmtRelative(automation.workerHeartbeatAt)} · {data.database.kind === "remote" ? "Turso" : "Local SQLite"}
+          </p>
+          <form action="/api/admin/logout" method="post">
+            <Button type="submit" size="sm" variant="ghost" className="w-full justify-start" icon={<LogOut className="size-3.5" />}>
+              Sign out
+            </Button>
+          </form>
         </div>
-      </header>
+      </aside>
 
-      <div className="mx-auto max-w-[1500px] px-4 py-6 sm:px-6">
-        {toast ? (
-          <div
-            className={cn(
-              "fixed right-4 bottom-4 z-50 flex max-w-md items-start gap-2 rounded-xl border px-4 py-3 text-sm shadow-overlay",
-              toast.kind === "error" ? "border-danger-100 bg-danger-50 text-danger-700" : "border-positive-100 bg-positive-50 text-positive-700",
-            )}
-            role="status"
-          >
-            {toast.kind === "error" ? <AlertTriangle className="mt-0.5 size-4 shrink-0" /> : <CheckCircle2 className="mt-0.5 size-4 shrink-0" />}
-            <span className="leading-relaxed">{toast.message}</span>
-          </div>
-        ) : null}
-
-        {paused ? (
-          <div className="mb-4 flex flex-wrap items-start gap-3 rounded-2xl border border-danger-100 bg-danger-50 px-4 py-3 text-sm text-danger-700">
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-            <div className="min-w-0 flex-1">
-              <p className="font-medium">Automation is paused — no new messages will be generated or sent.</p>
-              <p className="mt-1 text-xs leading-relaxed">
-                Reason: {automation.holdReason ?? "Manual pause"}
-                {automation.holdSource ? ` · source: ${automation.holdSource}` : ""}
-                {automation.holdAt ? ` · ${fmtDate(automation.holdAt)}` : ""}. Read-only sync and verification can still run.
-              </p>
-            </div>
-          </div>
-        ) : null}
-
-        {!gmail.configured || gmail.account?.status === "error" ? (
-          <div className="mb-4 flex flex-wrap items-start gap-3 rounded-2xl border border-caution-100 bg-caution-50 px-4 py-3 text-sm text-caution-700">
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-            <div className="min-w-0 flex-1">
-              <p className="font-medium">
-                {!gmail.configured ? "Gmail is not connected yet." : "Gmail needs attention."}
-              </p>
-              <p className="mt-1 text-xs leading-relaxed">
-                {!gmail.configured
-                  ? "Add your Gmail address and a 16-character Google App Password in Gmail Settings to enable sending, test emails, replies and bounce sync."
-                  : gmail.account?.lastError ?? "Run Test connection in Gmail Settings."}
-              </p>
-            </div>
-            <Button size="sm" variant="secondary" onClick={() => setSection("gmail")} icon={<Mail className="size-3.5" />}>
-              Open Gmail Settings
-            </Button>
-          </div>
-        ) : null}
-
-        <nav className="mb-6 flex gap-1 overflow-x-auto rounded-2xl border border-line bg-surface p-1.5 shadow-card">
-          {NAV.map((item) => {
-            const Icon = item.icon;
-            const active = section === item.id;
-            const badge =
-              item.id === "leads"
-                ? counts.leads.active
-                : item.id === "verification"
-                  ? counts.queue.pending
-                  : item.id === "history"
-                    ? counts.outreach.total
-                    : null;
-            return (
+      <div className="min-h-screen lg:pl-72">
+        <header className="sticky top-0 z-20 border-b border-line bg-surface/95 backdrop-blur">
+          <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-6">
+            <div className="flex min-w-0 items-center gap-2.5">
               <button
-                key={item.id}
                 type="button"
-                onClick={() => setSection(item.id)}
+                className="grid size-9 shrink-0 place-items-center rounded-xl border border-line bg-surface text-ink-soft hover:bg-surface-sunken lg:hidden"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open navigation"
+              >
+                <Menu className="size-4" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="truncate text-base font-semibold tracking-tight text-ink">
+                  {NAV.find((item) => item.id === section)?.label ?? "Dashboard"}
+                </h1>
+                <p className="hidden text-[11px] text-ink-faint sm:block">Private automated prospecting workspace</p>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+              <span
                 className={cn(
-                  "inline-flex shrink-0 items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors",
-                  active ? "bg-accent-700 text-white shadow-card" : "text-ink-soft hover:bg-surface-sunken hover:text-ink",
+                  "hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium sm:inline-flex",
+                  paused ? "border-danger-100 bg-danger-50 text-danger-700" : "border-positive-100 bg-positive-50 text-positive-700",
                 )}
               >
-                <Icon className="size-3.5" />
-                {item.label}
-                {badge !== null && badge > 0 ? (
-                  <span className={cn("rounded-full px-1.5 py-0.5 text-[10px]", active ? "bg-white/20 text-white" : "bg-surface-sunken text-ink-muted")}>
-                    {badge.toLocaleString()}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </nav>
+                <span className={cn("size-1.5 rounded-full", paused ? "bg-danger-600" : "bg-positive-600")} />
+                {paused ? "Paused" : "Active"}
+              </span>
+              <Button size="sm" variant="ghost" onClick={() => void refresh()} loading={refreshing} icon={<RefreshCw className="size-3.5" />}>
+                <span className="hidden sm:inline">Refresh</span>
+              </Button>
+              {paused ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={busy === "resume"}
+                  onClick={async () => {
+                    const result = await act("resume");
+                    if (result) notify({ kind: "ok", message: "Automation resumed. Sending will respect the daily limit and ramp." });
+                  }}
+                  icon={<Play className="size-3.5" />}
+                >
+                  Resume
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={busy === "pause"}
+                  onClick={async () => {
+                    const result = await act("pause", { reason: "Paused manually by owner" });
+                    if (result) notify({ kind: "ok", message: "Automation paused. No messages will be sent or generated." });
+                  }}
+                  icon={<Pause className="size-3.5" />}
+                >
+                  Pause
+                </Button>
+              )}
+            </div>
+          </div>
+        </header>
+
+        <main className="mx-auto max-w-[1500px] px-4 py-5 sm:px-6 lg:py-7">
+          {toast ? (
+            <div
+              className={cn(
+                "fixed right-4 bottom-4 z-50 flex max-w-md items-start gap-2 rounded-xl border px-4 py-3 text-sm shadow-overlay",
+                toast.kind === "error" ? "border-danger-100 bg-danger-50 text-danger-700" : "border-positive-100 bg-positive-50 text-positive-700",
+              )}
+              role="status"
+            >
+              {toast.kind === "error" ? <AlertTriangle className="mt-0.5 size-4 shrink-0" /> : <CheckCircle2 className="mt-0.5 size-4 shrink-0" />}
+              <span className="leading-relaxed">{toast.message}</span>
+            </div>
+          ) : null}
+
+          {paused ? (
+            <div className="mb-4 flex flex-wrap items-start gap-3 rounded-2xl border border-danger-100 bg-danger-50 px-4 py-3 text-sm text-danger-700">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium">Automation is paused — no new messages will be generated or sent.</p>
+                <p className="mt-1 text-xs leading-relaxed">
+                  Reason: {automation.holdReason ?? "Manual pause"}
+                  {automation.holdSource ? ` · source: ${automation.holdSource}` : ""}
+                  {automation.holdAt ? ` · ${fmtDate(automation.holdAt)}` : ""}. Read-only sync and verification can still run.
+                </p>
+              </div>
+            </div>
+          ) : null}
+
+          {!gmail.configured || gmail.account?.status === "error" ? (
+            <div className="mb-4 flex flex-wrap items-start gap-3 rounded-2xl border border-caution-100 bg-caution-50 px-4 py-3 text-sm text-caution-700">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium">
+                  {!gmail.configured ? "Gmail is not connected yet." : "Gmail needs attention."}
+                </p>
+                <p className="mt-1 text-xs leading-relaxed">
+                  {!gmail.configured
+                    ? "Add your Gmail address and a 16-character Google App Password in Gmail Settings to enable sending, test emails, replies and bounce sync."
+                    : gmail.account?.lastError ?? "Run Test connection in Gmail Settings."}
+                </p>
+              </div>
+              <Button size="sm" variant="secondary" onClick={() => setSection("gmail")} icon={<Mail className="size-3.5" />}>
+                Open Gmail Settings
+              </Button>
+            </div>
+          ) : null}
 
         {section === "overview" ? (
           <div className="space-y-5">
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <Stat label="Qualified verified leads" value={counts.leads.active} hint={`Only verified no-website leads · ${counts.leads.expired.toLocaleString()} expired`} />
-              <Stat label="Discovery & staging" value={counts.businesses.active} hint={`${counts.businesses.unverified.toLocaleString()} awaiting website check · ${counts.businesses.noWebsite.toLocaleString()} no-website candidates`} />
-              <Stat label="Verification progress" value={`${counts.queue.qualified.toLocaleString()} / ${counts.queue.total.toLocaleString()}`} hint={`${counts.queue.pending.toLocaleString()} pending · ${counts.queue.rejected.toLocaleString()} rejected`} />
-              <Stat label="Sent today" value={`${automation.allowance.sentToday} / ${sendLimit}`} hint={`${automation.allowance.remainingToday} remaining today${automation.allowance.rampEnabled ? ` · ramp ${automation.allowance.rampCurrentLimit}/day` : ""} · ${counts.outreach.replied} replies · ${counts.outreach.bounced} bounces`} />
+              <Stat
+                label="Qualified prospects"
+                value={`${data.prospects.qualified.toLocaleString()} / ${data.prospects.target.toLocaleString()}`}
+                hint={`${data.prospects.verifiedValid.toLocaleString()} valid verified · ${data.prospects.remaining.toLocaleString()} to target${data.prospects.milestoneReached ? ` · milestone reached ${fmtDate(data.prospects.milestoneReachedAt)}` : ""}`}
+              />
+              <Stat label="Discovery & staging" value={counts.businesses.active} hint={`${counts.businesses.unverified.toLocaleString()} awaiting website check · ${counts.businesses.noWebsite.toLocaleString()} no-website · mode ${data.scheduler.qualificationMode === "any_legitimate" ? "any legitimate" : "no website"}`} />
+              <Stat label="Verification progress" value={`${counts.queue.qualified.toLocaleString()} / ${counts.queue.total.toLocaleString()}`} hint={`${counts.queue.pending.toLocaleString()} pending · ${counts.queue.rejected.toLocaleString()} rejected · expiry ${data.settings.verification_expiry_days ?? "30"}d`} />
+              <Stat label="Sent today" value={`${automation.allowance.sentToday} / ${sendLimit}`} hint={`${automation.allowance.remainingToday} remaining today · hourly cap ${data.settings.hourly_send_limit ?? "5"}${automation.allowance.rampEnabled ? ` · ramp ${automation.allowance.rampCurrentLimit}/day` : ""} · ${counts.outreach.replied} replies · ${counts.outreach.bounced} bounces`} />
+            </div>
+
+            <div className="grid gap-5 xl:grid-cols-[1.1fr_1fr]">
+              <Card
+                title="Automation cycle & prospect target"
+                subtitle="Durable bounded cycle jobs are persisted and idempotent per UTC cycle. Discovery and sending can be toggled independently without removing existing data."
+                action={<Badge tone={toneFor(data.scheduler.lastCycleStatus ?? "pending")}>{data.scheduler.lastCycleStatus ?? "not run"}</Badge>}
+              >
+                <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                  <div className="rounded-xl border border-line bg-surface-muted p-2.5">
+                    <p className="text-[10px] uppercase text-ink-faint">Next cycle</p>
+                    <p className="mt-0.5 font-medium text-ink">{fmtDate(data.scheduler.nextRunAt)}</p>
+                  </div>
+                  <div className="rounded-xl border border-line bg-surface-muted p-2.5">
+                    <p className="text-[10px] uppercase text-ink-faint">Cadence / window</p>
+                    <p className="mt-0.5 font-medium text-ink">{data.scheduler.cycleHours}h / {data.scheduler.windowMinutes}m</p>
+                  </div>
+                  <div className="rounded-xl border border-line bg-surface-muted p-2.5">
+                    <p className="text-[10px] uppercase text-ink-faint">Last success</p>
+                    <p className="mt-0.5 font-medium text-ink">{fmtDate(data.scheduler.lastSuccessAt)}</p>
+                  </div>
+                  <div className="rounded-xl border border-line bg-surface-muted p-2.5">
+                    <p className="text-[10px] uppercase text-ink-faint">Consecutive failures</p>
+                    <p className={cn("mt-0.5 font-medium", data.scheduler.consecutiveFailures > 0 ? "text-danger-700" : "text-ink")}>{data.scheduler.consecutiveFailures}</p>
+                  </div>
+                </div>
+                <div className="mt-3">
+                  <div className="mb-1 flex items-baseline justify-between text-[11px] text-ink-muted">
+                    <span>Prospect milestone progress</span>
+                    <span className="font-medium text-ink">{data.prospects.qualified.toLocaleString()} / {data.prospects.target.toLocaleString()}</span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-surface-sunken">
+                    <div className="h-full rounded-full bg-accent-600 transition-all" style={{ width: `${Math.min(100, Math.round((data.prospects.qualified / Math.max(1, data.prospects.target)) * 100))}%` }} />
+                  </div>
+                  {data.prospects.milestoneReached ? (
+                    <p className="mt-2 text-[11px] leading-relaxed text-positive-700">Milestone reached with real qualified rows. Discovery and replacement batches continue.</p>
+                  ) : (
+                    <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">Target is not reported as reached until {data.prospects.target.toLocaleString()} unique qualified rows actually exist.</p>
+                  )}
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant={data.scheduler.discoveryEnabled ? "secondary" : "primary"}
+                    loading={busy === "save_settings"}
+                    onClick={async () => {
+                      const result = await act("save_settings", { settings: { discovery_enabled: data.scheduler.discoveryEnabled ? "false" : "true" } });
+                      if (result) notify({ kind: "ok", message: `Discovery ${data.scheduler.discoveryEnabled ? "disabled" : "enabled"}.` });
+                    }}
+                  >
+                    {data.scheduler.discoveryEnabled ? "Disable discovery" : "Enable discovery"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={data.scheduler.sendingEnabled ? "secondary" : "primary"}
+                    loading={busy === "save_settings"}
+                    onClick={async () => {
+                      const result = await act("save_settings", { settings: { sending_enabled: data.scheduler.sendingEnabled ? "false" : "true" } });
+                      if (result) notify({ kind: "ok", message: `Sending ${data.scheduler.sendingEnabled ? "disabled" : "enabled"}.` });
+                    }}
+                  >
+                    {data.scheduler.sendingEnabled ? "Disable sending" : "Enable sending"}
+                  </Button>
+                  <span className="text-[11px] text-ink-faint">Discovery {data.scheduler.discoveryEnabled ? "on" : "off"} · sending {data.scheduler.sendingEnabled ? "on" : "off"}</span>
+                </div>
+              </Card>
+
+              <Card
+                title="Notifications"
+                subtitle="Only meaningful events: qualified replies, deliverability pauses, critical failures, Gmail auth issues and milestones."
+                action={
+                  data.unreadNotifications > 0 ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={busy === "mark_notifications_read"}
+                      onClick={async () => {
+                        const result = await act("mark_notifications_read");
+                        if (result) notify({ kind: "ok", message: "Notifications marked read." });
+                      }}
+                    >
+                      <Bell className="size-3.5" /> Mark all read ({data.unreadNotifications})
+                    </Button>
+                  ) : (
+                    <Badge>all read</Badge>
+                  )
+                }
+              >
+                <div className="scroll-slim max-h-52 space-y-1.5 overflow-y-auto pr-1">
+                  {data.notifications.length === 0 ? <p className="text-xs text-ink-faint">No notifications yet.</p> : null}
+                  {data.notifications.map((notification) => (
+                    <div key={notification.id} className={cn("rounded-lg border px-3 py-2", notification.read_at ? "border-line bg-surface-muted" : "border-caution-100 bg-caution-50")}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-ink">{notification.title}</p>
+                        <Badge tone={toneFor(notification.level)}>{notification.type.replaceAll("_", " ")}</Badge>
+                      </div>
+                      <p className="mt-1 break-words text-[11px] leading-relaxed text-ink-soft">{notification.message}</p>
+                      <p className="mt-1 text-[10px] text-ink-faint">{fmtRelative(notification.created_at)}</p>
+                    </div>
+                  ))}
+                </div>
+              </Card>
             </div>
 
             <Card
@@ -691,7 +1111,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
               </div>
             </Card>
 
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
               <Card title="Gmail connection">
                 <div className="flex items-center justify-between gap-2">
                   <Badge tone={gmail.configured && gmail.account?.status === "connected" ? toneFor("connected") : gmail.account?.status === "error" ? toneFor("error") : toneFor("pending")}>
@@ -720,8 +1140,36 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                   <span className="text-[11px] text-ink-faint">Worker {fmtRelative(automation.workerHeartbeatAt)}</span>
                 </div>
                 <p className="mt-2 text-[11px] leading-relaxed text-ink-soft">Last successful run: {fmtDate(automation.lastSuccessfulRunAt)}</p>
-                <p className="mt-1 text-[11px] leading-relaxed text-ink-faint">Last cron: {fmtDate(automation.lastCronAt)} · jobs {data.jobSummary.pending} pending / {data.jobSummary.failed} failed</p>
+                <p className="mt-1 text-[11px] leading-relaxed text-ink-faint">Next cycle: {fmtDate(data.scheduler.nextRunAt)} · jobs {data.jobSummary.pending} pending / {data.jobSummary.failed} failed</p>
                 <Button className="mt-2" size="sm" variant="ghost" onClick={() => setSection("health")}>System health</Button>
+              </Card>
+              <Card title="Deliverability & sender auth">
+                <div className="flex items-center justify-between gap-2">
+                  <Badge tone={data.deliverability.risk === "high" ? toneFor("error") : data.deliverability.risk === "medium" ? toneFor("pending") : toneFor(data.deliverability.risk === "low" ? "active" : "unknown")}>
+                    risk: {data.deliverability.risk}
+                  </Badge>
+                  <span className="text-[11px] text-ink-faint">{data.deliverability.guardEnabled ? "guard on" : "guard off"}</span>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
+                  <Badge tone={data.deliverability.spf === "present" ? toneFor("active") : toneFor("pending")}>SPF {data.deliverability.spf}</Badge>
+                  <Badge tone={data.deliverability.dkim === "present" ? toneFor("active") : toneFor("pending")}>DKIM {data.deliverability.dkim}</Badge>
+                  <Badge tone={data.deliverability.dmarc === "present" ? toneFor("active") : toneFor("pending")}>DMARC {data.deliverability.dmarc}</Badge>
+                </div>
+                <p className="mt-2 break-words font-mono text-[10px] text-ink-faint">{data.deliverability.domain ?? "Connect Gmail to check sender domain"}</p>
+                <p className="mt-1 text-[10px] leading-relaxed text-ink-faint">{data.deliverability.summary || "No sender authentication check has run yet."}</p>
+                <p className="mt-1 text-[10px] text-ink-faint">Last check {fmtDate(data.deliverability.lastCheckAt)}</p>
+                <Button
+                  className="mt-2"
+                  size="sm"
+                  variant="ghost"
+                  loading={busy === "trigger_job"}
+                  onClick={async () => {
+                    const result = await act("trigger_job", { type: "deliverability_check" });
+                    if (result) notify({ kind: "ok", message: "Deliverability check queued." });
+                  }}
+                >
+                  Run deliverability check
+                </Button>
               </Card>
             </div>
 
@@ -778,28 +1226,397 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
             </div>
 
             <Card title="Recent jobs" subtitle="Idempotent queue rows. Failed jobs can be retried; repeated daily cron pings never create duplicates.">
-              <JobsTable jobs={data.jobs.slice(0, 12)} busy={busy} onRetry={(jobId) => void act("retry_job", { jobId })} />
+              <JobsTable
+                jobs={data.jobs.slice(0, 12)}
+                busy={busy}
+                onRetry={(jobId) => void act("retry_job", { jobId })}
+                onAction={(action, jobId) => void handleJobAction(action, jobId)}
+              />
+            </Card>
+          </div>
+        ) : null}
+
+        {section === "discovery" ? (
+          <div className="space-y-5">
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <Stat label="Total discovered" value={data.discovery.totalDiscovered.toLocaleString()} hint="Cumulative new businesses stored from public sources" />
+              <Stat label="Staging businesses" value={counts.businesses.active.toLocaleString()} hint={`${counts.businesses.unverified.toLocaleString()} awaiting website check · ${counts.businesses.noWebsite.toLocaleString()} no-website`} />
+              <Stat label="Qualified prospects" value={`${data.prospects.qualified.toLocaleString()} / ${data.prospects.target.toLocaleString()}`} hint={`${data.prospects.verifiedValid.toLocaleString()} valid verified · mode ${data.scheduler.qualificationMode === "any_legitimate" ? "any legitimate" : "no website"}`} />
+              <Stat label="Rejected (cumulative)" value={counts.queue.rejected.toLocaleString()} hint="Rejected email/contact data purged; reason summaries kept" />
+            </div>
+
+            <Card
+              title="Qualification, regions & verification rules"
+              subtitle="Configure worldwide discovery filters and qualification policy. These settings drive scheduled discovery/verification and AI campaigns; manual campaigns can override the qualification mode."
+            >
+              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <Field label="Qualification mode" hint="Strict mode excludes businesses with reachable websites.">
+                  <select className={INPUT} value={settingsValue("qualification_mode") || "no_website"} onChange={(event) => setSettingField("qualification_mode", event.target.value)}>
+                    <option value="no_website">No official website only</option>
+                    <option value="any_legitimate">Any legitimate business with verified public email</option>
+                  </select>
+                </Field>
+                <Field label="Prospect target" hint="Milestone notification fires only when this many real qualified rows exist.">
+                  <input className={INPUT} type="number" min={1} max={1000000} value={settingsValue("prospect_target")} onChange={(event) => setSettingField("prospect_target", event.target.value)} />
+                </Field>
+                <Field label="Minimum qualification score" hint="0–100. Applied to qualification scoring metadata.">
+                  <input className={INPUT} type="number" min={0} max={100} value={settingsValue("qualification_min_score")} onChange={(event) => setSettingField("qualification_min_score", event.target.value)} />
+                </Field>
+                <Field label="Verification expiry (days)" hint="Leads are re-verified after this period and before sending.">
+                  <input className={INPUT} type="number" min={1} max={180} value={settingsValue("verification_expiry_days")} onChange={(event) => setSettingField("verification_expiry_days", event.target.value)} />
+                </Field>
+                <div className="sm:col-span-2">
+                  <Field label="Regions" hint={`Comma-separated: ${REGIONS.join(", ")}.`}>
+                    <input className={INPUT} value={listSettingText("discovery_regions")} onChange={(event) => setSettingField("discovery_regions", event.target.value)} placeholder="Africa, Europe, North America, South America, Asia, Oceania" />
+                  </Field>
+                </div>
+                <Field label="Country codes" hint="Comma-separated ISO codes, e.g. NG, US, GB, DE, KE. Intersected with selected regions.">
+                  <input className={INPUT} value={listSettingText("discovery_country_codes")} onChange={(event) => setSettingField("discovery_country_codes", event.target.value)} placeholder="NG, US, GB" />
+                </Field>
+                <Field label="Industries / categories" hint="Comma-separated commercial categories or search terms.">
+                  <input className={INPUT} value={listSettingText("discovery_industries")} onChange={(event) => setSettingField("discovery_industries", event.target.value)} placeholder="plumber, restaurant, dentist, law firm" />
+                </Field>
+                <Field label="Automation cycle (hours)" hint="Cycle bucket size; 12 gives two cycles per UTC day.">
+                  <input className={INPUT} type="number" min={1} max={24} value={settingsValue("automation_cycle_hours")} onChange={(event) => setSettingField("automation_cycle_hours", event.target.value)} />
+                </Field>
+                <Field label="Cycle operating window (minutes)" hint="Bounded work window per cycle (10–180).">
+                  <input className={INPUT} type="number" min={10} max={180} value={settingsValue("automation_window_minutes")} onChange={(event) => setSettingField("automation_window_minutes", event.target.value)} />
+                </Field>
+                <div className="flex flex-col justify-center gap-2 rounded-xl border border-line bg-surface-muted p-3 sm:col-span-2">
+                  <label className="flex items-center gap-2 text-xs font-medium text-ink-soft">
+                    <input type="checkbox" className="size-4 accent-[var(--color-accent-600)]" checked={settingsValue("discovery_enabled") !== "false"} onChange={(event) => setSettingField("discovery_enabled", event.target.checked ? "true" : "false")} />
+                    Discovery enabled (scheduled discovery and enrichment)
+                  </label>
+                  <label className="flex items-center gap-2 text-xs font-medium text-ink-soft">
+                    <input type="checkbox" className="size-4 accent-[var(--color-accent-600)]" checked={settingsValue("sending_enabled") !== "false"} onChange={(event) => setSettingField("sending_enabled", event.target.checked ? "true" : "false")} />
+                    Sending enabled (Gmail queue worker still enforces limits, pause and guard)
+                  </label>
+                  <label className="flex items-center gap-2 text-xs font-medium text-ink-soft">
+                    <input type="checkbox" className="size-4 accent-[var(--color-accent-600)]" checked={settingsValue("deliverability_guard_enabled") !== "false"} onChange={(event) => setSettingField("deliverability_guard_enabled", event.target.checked ? "true" : "false")} />
+                    Deliverability guard (block sending when sender auth risk is high)
+                  </label>
+                </div>
+              </div>
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <Button variant="primary" loading={busy === "save_settings"} onClick={() => void handleSaveSettings()} icon={<Save className="size-3.5" />}>
+                  Save discovery & qualification settings
+                </Button>
+                <Button
+                  variant="secondary"
+                  loading={busy === "trigger_job"}
+                  onClick={async () => {
+                    const result = await act("trigger_job", { type: "automation_cycle" });
+                    if (result) notify({ kind: "ok", message: `Automation cycle queued${result.cycleKey ? ` (${String(result.cycleKey)})` : ""}.` });
+                  }}
+                  icon={<Play className="size-3.5" />}
+                >
+                  Run automation cycle now
+                </Button>
+                <Button
+                  variant="secondary"
+                  loading={busy === "trigger_job"}
+                  onClick={async () => {
+                    const result = await act("trigger_job", { type: "website_enrichment" });
+                    if (result) notify({ kind: "ok", message: "Contact-page enrichment queued." });
+                  }}
+                >
+                  Research contact pages
+                </Button>
+                {settingsDirty ? <span className="text-[11px] text-caution-700">Unsaved changes</span> : null}
+              </div>
+            </Card>
+
+            <div className="grid gap-5 xl:grid-cols-[1fr_1fr]">
+              <Card
+                title="Bulk discovery"
+                subtitle="Persistent background job. Overture Maps local data is preferred when present; OpenStreetMap Overpass is used for selected cities or as a fallback. Target counts never guarantee results — the run stops when the source is exhausted."
+              >
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="Country">
+                    <select
+                      className={INPUT}
+                      value={bulkForm.country}
+                      onChange={(event) => setBulkForm((prev) => ({ ...prev, country: event.target.value, city: "" }))}
+                    >
+                      {ALL_COUNTRIES.map((country) => (
+                        <option key={country} value={country}>{country}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="City / locality" hint="Leave blank for the whole country. Overture accepts any locality; OSM uses supported cities.">
+                    <input
+                      className={INPUT}
+                      list="discovery-city-options"
+                      value={bulkForm.city}
+                      onChange={(event) => setBulkForm((prev) => ({ ...prev, city: event.target.value }))}
+                      placeholder="All cities"
+                    />
+                    <datalist id="discovery-city-options">
+                      {bulkCities.map((place) => (
+                        <option key={place.name} value={place.city} />
+                      ))}
+                    </datalist>
+                  </Field>
+                  <Field label="Industry" hint="Mapped to source categories/tags. Leave blank for all commercial categories.">
+                    <select
+                      className={INPUT}
+                      value={bulkForm.industry}
+                      onChange={(event) => setBulkForm((prev) => ({ ...prev, industry: event.target.value }))}
+                    >
+                      <option value="">All commercial industries</option>
+                      {CRAWL_TRADES.map((trade) => (
+                        <option key={trade} value={trade}>{trade}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Target businesses" hint="e.g. 20,000 over time. Processing happens in batches, not during app start.">
+                    <input
+                      className={INPUT}
+                      type="number"
+                      min={1}
+                      max={250000}
+                      step={1000}
+                      value={bulkForm.target}
+                      onChange={(event) => setBulkForm((prev) => ({ ...prev, target: event.target.value }))}
+                    />
+                  </Field>
+                  <Field label="Source" hint="Auto uses Overture if local parquet files exist, otherwise OSM.">
+                    <select
+                      className={INPUT}
+                      value={bulkForm.source}
+                      onChange={(event) => setBulkForm((prev) => ({ ...prev, source: event.target.value }))}
+                    >
+                      <option value="auto">Auto (Overture → OSM fallback)</option>
+                      <option value="overture">Overture Maps local dataset</option>
+                      <option value="osm">OpenStreetMap Overpass</option>
+                    </select>
+                  </Field>
+                </div>
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    loading={busy === "start_bulk_discovery"}
+                    disabled={Boolean(activeBulk) || busy !== null}
+                    onClick={() => void handleStartBulk()}
+                    icon={<Search className="size-3.5" />}
+                  >
+                    Start bulk discovery
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    loading={busy === "trigger_job"}
+                    disabled={busy !== null}
+                    onClick={async () => {
+                      const result = await act("trigger_job", { type: "website_qualification" });
+                      if (result) notify({ kind: "ok", message: "Website qualification queued." });
+                    }}
+                    icon={<ShieldCheck className="size-3.5" />}
+                  >
+                    Qualify websites
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    loading={busy === "trigger_job"}
+                    disabled={busy !== null}
+                    onClick={async () => {
+                      const result = await act("trigger_job", { type: "verification" });
+                      if (result) notify({ kind: "ok", message: "Email verification queued or resumed." });
+                    }}
+                    icon={<CheckCircle2 className="size-3.5" />}
+                  >
+                    Start / resume verification
+                  </Button>
+                </div>
+                <p className="mt-3 text-[11px] leading-relaxed text-ink-faint">
+                  Discovered records enter staging only. Emails must pass Stage 1 and Stage 2 before entering Qualified Leads; rejected addresses are purged. Website qualification and email verification run independently, and all jobs pause/resume safely.
+                </p>
+              </Card>
+
+              <Card
+                title="Active bulk run"
+                subtitle="Progress is saved in the database; pausing or restarting the worker resumes from the saved cursor."
+                action={activeBulk ? <Badge tone={toneFor(activeBulk.status)}>{activeBulk.status}</Badge> : undefined}
+              >
+                {activeBulk ? (
+                  <div>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-semibold text-ink">
+                          {activeBulk.industry || "All commercial industries"} · {activeBulk.city || activeBulk.country}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-ink-faint">
+                          {activeBulk.country} {activeBulk.city ? `· ${activeBulk.city}` : ""} · source {activeBulk.source} · run {activeBulk.id}
+                        </p>
+                      </div>
+                      <span className="text-xs font-medium text-ink">{activeBulk.discovered.toLocaleString()} / {activeBulk.target.toLocaleString()}</span>
+                    </div>
+                    <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-surface-sunken">
+                      <div className="h-full rounded-full bg-accent-600 transition-all" style={{ width: `${bulkPct}%` }} />
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                      <div className="rounded-xl border border-line bg-surface-muted p-2.5">
+                        <p className="text-[10px] uppercase text-ink-faint">Processed</p>
+                        <p className="mt-0.5 font-semibold text-ink">{activeBulk.discovered.toLocaleString()}</p>
+                      </div>
+                      <div className="rounded-xl border border-line bg-surface-muted p-2.5">
+                        <p className="text-[10px] uppercase text-ink-faint">New unique</p>
+                        <p className="mt-0.5 font-semibold text-ink">{activeBulk.new_businesses.toLocaleString()}</p>
+                      </div>
+                      <div className="rounded-xl border border-line bg-surface-muted p-2.5">
+                        <p className="text-[10px] uppercase text-ink-faint">Emails staged</p>
+                        <p className="mt-0.5 font-semibold text-ink">{activeBulk.emails_staged.toLocaleString()}</p>
+                      </div>
+                      <div className="rounded-xl border border-line bg-surface-muted p-2.5">
+                        <p className="text-[10px] uppercase text-ink-faint">Queries / errors</p>
+                        <p className="mt-0.5 font-semibold text-ink">{activeBulk.queries.toLocaleString()} / {activeBulk.errors.toLocaleString()}</p>
+                      </div>
+                    </div>
+                    {activeBulk.last_error ? (
+                      <p className="mt-3 break-words rounded-lg border border-danger-100 bg-danger-50 px-3 py-2 text-[11px] leading-relaxed text-danger-700">{activeBulk.last_error}</p>
+                    ) : null}
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      {activeBulk.status === "paused" ? (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          loading={busy === "resume_job"}
+                          disabled={!activeBulk.job_id || busy !== null}
+                          onClick={() => activeBulk.job_id && void handleJobAction("resume_job", activeBulk.job_id)}
+                          icon={<Play className="size-3.5" />}
+                        >
+                          Resume
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={busy === "pause_job"}
+                          disabled={!activeBulk.job_id || busy !== null}
+                          onClick={() => activeBulk.job_id && void handleJobAction("pause_job", activeBulk.job_id)}
+                          icon={<Pause className="size-3.5" />}
+                        >
+                          Pause
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        loading={busy === "cancel_job"}
+                        disabled={!activeBulk.job_id || busy !== null}
+                        onClick={() => activeBulk.job_id && void handleJobAction("cancel_job", activeBulk.job_id)}
+                        icon={<X className="size-3.5" />}
+                      >
+                        Cancel run
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-line bg-surface-muted p-5 text-center">
+                    <Search className="mx-auto size-5 text-ink-faint" />
+                    <p className="mt-2 text-xs font-medium text-ink-soft">No active bulk discovery run</p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-ink-faint">
+                      Choose a country, optional city/industry and target on the left. The standalone worker processes batches in the background. You can start verification independently once candidates exist.
+                    </p>
+                  </div>
+                )}
+              </Card>
+            </div>
+
+            <div className="grid gap-5 xl:grid-cols-[1fr_1.35fr]">
+              <Card title="Discovered by market" subtitle="Staging businesses plus current qualified leads. Duplicate identities and previously rejected records may reduce unique totals.">
+                <div className="space-y-3">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-surface-muted text-[11px] text-ink-muted">
+                        <tr>
+                          <th className="px-3 py-2 font-medium">Country</th>
+                          <th className="px-3 py-2 font-medium">Staging</th>
+                          <th className="px-3 py-2 font-medium">Qualified leads</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line">
+                        {data.discovery.byCountry.map((row) => (
+                          <tr key={row.country}>
+                            <td className="px-3 py-2 font-medium text-ink">{row.country}</td>
+                            <td className="px-3 py-2 text-ink-muted">{row.businesses.toLocaleString()}</td>
+                            <td className="px-3 py-2 text-ink-muted">{row.leads.toLocaleString()}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {data.discovery.byCountry.length === 0 ? <p className="px-3 py-5 text-center text-xs text-ink-muted">No businesses discovered yet.</p> : null}
+                  </div>
+                  {data.discovery.byIndustry.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {data.discovery.byIndustry.map((row) => (
+                        <Badge key={row.tradeKey}>{row.tradeKey}: {row.businesses.toLocaleString()}</Badge>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              </Card>
+
+              <Card title="Discovery & verification jobs" subtitle="Pause, resume or cancel background jobs. Failures keep their error details and can be retried.">
+                <JobsTable
+                  jobs={data.jobs.filter((job) => ["automation_cycle", "discovery", "website_enrichment", "website_qualification", "verification", "lead_reverification", "deliverability_check"].includes(job.type)).slice(0, 12)}
+                  busy={busy}
+                  onRetry={(jobId) => void act("retry_job", { jobId })}
+                  onAction={(action, jobId) => void handleJobAction(action, jobId)}
+                />
+              </Card>
+            </div>
+
+            <Card title="Recent bulk discovery runs" subtitle="Persistent run history with processed, new unique and staged email counts.">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[980px] text-left text-xs">
+                  <thead className="bg-surface-muted text-[11px] text-ink-muted">
+                    <tr>
+                      {["Started", "Market", "Industry", "Source", "Status", "Processed / target", "New unique", "Emails staged", "Queries / errors", "Issue"].map((header) => (
+                        <th key={header} className="px-3 py-2.5 font-medium">{header}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {data.discovery.runs.map((row) => (
+                      <tr key={row.id} className="align-top hover:bg-surface-muted">
+                        <td className="px-3 py-2.5 text-ink-muted">{fmtDate(row.created_at)}</td>
+                        <td className="px-3 py-2.5 font-medium text-ink">{[row.city, row.country].filter(Boolean).join(", ")}</td>
+                        <td className="px-3 py-2.5 text-ink-soft">{row.industry ?? "All commercial"}</td>
+                        <td className="px-3 py-2.5 text-ink-muted">{row.source}</td>
+                        <td className="px-3 py-2.5"><Badge tone={toneFor(row.status)}>{row.status}</Badge></td>
+                        <td className="px-3 py-2.5 text-ink-muted">{row.discovered.toLocaleString()} / {row.target.toLocaleString()}</td>
+                        <td className="px-3 py-2.5 text-ink-muted">{row.new_businesses.toLocaleString()}</td>
+                        <td className="px-3 py-2.5 text-ink-muted">{row.emails_staged.toLocaleString()}</td>
+                        <td className="px-3 py-2.5 text-ink-muted">{row.queries.toLocaleString()} / {row.errors.toLocaleString()}</td>
+                        <td className="max-w-[250px] px-3 py-2.5 break-words text-[10px] leading-relaxed text-danger-700">{row.last_error ?? "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {data.discovery.runs.length === 0 ? <p className="px-3 py-8 text-center text-xs text-ink-muted">No bulk runs yet. Start one above; the daily rotating discovery job still runs automatically.</p> : null}
+              </div>
             </Card>
           </div>
         ) : null}
 
         {section === "leads" ? (
           <div className="space-y-5">
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <Stat label="Active qualified leads" value={counts.leads.active} hint="Only emails that passed Stage 1 + Stage 2 SMTP and have no official website" />
-              <Stat label="Total lead rows" value={counts.leads.total} hint={`${counts.leads.expired} expired (removed by 20-day cleanup)`} />
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+              <Stat label="Qualified prospects" value={`${data.prospects.qualified.toLocaleString()} / ${data.prospects.target.toLocaleString()}`} hint={`${data.prospects.verifiedValid.toLocaleString()} valid verified · ${data.prospects.remaining.toLocaleString()} remaining to target`} />
+              <Stat label="Active leads" value={counts.leads.active} hint={`${counts.leads.expired} expired · mode ${data.scheduler.qualificationMode === "any_legitimate" ? "any legitimate" : "no website"}`} />
+              <Stat label="Email statuses" value={`${(counts.leads.byEmailStatus.valid ?? 0).toLocaleString()} valid`} hint={Object.entries(counts.leads.byEmailStatus).filter(([key]) => key !== "valid").map(([key, n]) => `${key} ${n}`).join(" · ") || "Only valid/fresh emails are sendable"} />
               <Stat label="Messages queued / retrying" value={counts.messages.queued + counts.messages.retry} hint={`${counts.messages.sent} sent · ${counts.messages.failedPermanent} permanently failed`} />
-              <Stat label="Businesses without website" value={counts.businesses.noWebsite} hint={`${counts.businesses.hasWebsite} disqualified · ${counts.businesses.unverified} unverified`} />
+              <Stat label="Outreach lifecycle" value={Object.entries(counts.leads.byOutreachStatus).map(([key, n]) => `${key.replaceAll("_", " ")} ${n}`).slice(0, 2).join(" · ") || "none"} hint={`replied ${counts.outreach.replied} · bounced ${counts.outreach.bounced} · unsubscribed ${counts.outreach.unsubscribed}`} />
             </div>
             <Card
-              title="Qualified leads"
-              subtitle="Leads appear here only after Stage 1 DNS checks, Stage 2 SMTP mailbox signal (non-catch-all), website disqualification and suppression/duplicate checks. Data expires after the retention window."
+              title="Qualified prospects"
+              subtitle="Rows appear only after explicit verification status, qualification scoring, freshness, website mode and suppression/duplicate checks. Syntax/MX alone is never treated as mailbox proof; stale records are re-verified before sending."
             >
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[980px] text-left text-xs">
+                <table className="w-full min-w-[1280px] text-left text-xs">
                   <thead className="bg-surface-muted text-[11px] text-ink-muted">
                     <tr>
-                      {["Business", "Email", "Category / location", "Verification", "Qualified", "Expires", "Website evidence"].map((header) => (
+                      {["Business / source", "Email / status", "Category / location", "Verification metadata", "Outreach / reply", "Qualified / verified expiry", "Website evidence"].map((header) => (
                         <th key={header} className="px-3 py-2.5 font-medium">{header}</th>
                       ))}
                     </tr>
@@ -810,18 +1627,33 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                         <td className="px-3 py-2.5">
                           <p className="font-medium text-ink">{lead.business_name}</p>
                           <p className="mt-0.5 text-[10px] text-ink-faint">{lead.email_source ?? "source"} · {lead.business_id}</p>
+                          {lead.source_url ? (
+                            <a className="mt-0.5 block max-w-[220px] truncate text-[10px] text-accent-700 hover:underline" href={lead.source_url} target="_blank" rel="noreferrer">{lead.source_url}</a>
+                          ) : null}
                         </td>
-                        <td className="px-3 py-2.5 font-mono text-[11px] text-ink-soft">{lead.email}</td>
+                        <td className="px-3 py-2.5">
+                          <p className="font-mono text-[11px] text-ink-soft">{lead.email}</p>
+                          <Badge tone={toneFor(lead.email_status)}>{lead.email_status}</Badge>
+                          <p className="mt-1 text-[10px] text-ink-faint">score {lead.qualification_score} · {lead.confidence} confidence</p>
+                        </td>
                         <td className="px-3 py-2.5 text-ink-soft">
                           <p>{lead.category ?? lead.trade_key ?? "—"}</p>
                           <p className="text-[10px] text-ink-faint">{[lead.city, lead.region, lead.country].filter(Boolean).join(", ") || "—"}</p>
                         </td>
                         <td className="px-3 py-2.5">
-                          <Badge tone={toneFor(lead.confidence)}>{lead.confidence} confidence</Badge>
-                          <p className="mt-1 text-[10px] text-ink-faint">{lead.verification_method ?? "dns_mx+smtp_rcpt"}</p>
+                          <p className="text-[11px] text-ink-soft">{lead.verification_provider ?? "builtin"} · {lead.verification_outcome ?? "—"}</p>
+                          <p className="mt-0.5 text-[10px] text-ink-faint">{lead.verification_method ?? "dns_mx+smtp_rcpt"}</p>
+                          <p className="mt-0.5 text-[10px] text-ink-faint">verified {fmtDate(lead.verified_at)}</p>
                         </td>
-                        <td className="px-3 py-2.5 text-ink-muted">{fmtDate(lead.qualified_at)}</td>
-                        <td className="px-3 py-2.5 text-ink-muted">{fmtDate(lead.expires_at)}</td>
+                        <td className="px-3 py-2.5">
+                          <Badge tone={toneFor(lead.outreach_status)}>{lead.outreach_status.replaceAll("_", " ")}</Badge>
+                          {lead.reply_classification ? <p className="mt-1 text-[10px] text-ink-faint">reply: {lead.reply_classification}</p> : null}
+                          {lead.assigned_campaign_id ? <p className="mt-1 text-[10px] text-ink-faint">campaign {lead.assigned_campaign_id}</p> : null}
+                        </td>
+                        <td className="px-3 py-2.5 text-ink-muted">
+                          <p>qualified {fmtDate(lead.qualified_at)}</p>
+                          <p className="mt-0.5 text-[10px] text-danger-700">verify by {fmtDate(lead.verification_expires_at ?? lead.expires_at)}</p>
+                        </td>
                         <td className="max-w-[260px] px-3 py-2.5">
                           <Badge tone={toneFor(lead.website_status)}>{lead.website_status}</Badge>
                           <p className="mt-1 break-words text-[10px] leading-relaxed text-ink-faint">{evidenceText(lead.website_evidence)}</p>
@@ -832,7 +1664,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                 </table>
                 {data.leads.length === 0 ? (
                   <p className="px-3 py-10 text-center text-xs text-ink-muted">
-                    No qualified leads yet. Run discovery, qualify websites, then verify emails. Only verified no-website businesses with confirmed mailboxes are stored here.
+                    No qualified prospects yet. Run discovery, website enrichment/qualification, then verification. Only verified fresh prospects that meet the qualification mode are stored here.
                   </p>
                 ) : null}
               </div>
@@ -842,15 +1674,16 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
 
         {section === "verification" ? (
           <div className="space-y-5">
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <Stat label="Pending queue" value={counts.queue.pending} hint="Unverified addresses only; never shown as qualified leads" />
-              <Stat label="Qualified" value={counts.queue.qualified} hint="Passed both stages and saved as self-contained qualified leads" />
-              <Stat label="Rejected / removed" value={counts.queue.rejected} hint="Purged from staging and main database; only minimal reason retained" />
-              <Stat label="Websites awaiting check" value={counts.businesses.unverified} hint="Emails wait until their business's website status is decided" />
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+              <Stat label="Pending queue" value={counts.queue.pending} hint="Staging only; never reported as verified prospects" />
+              <Stat label="Qualified" value={counts.queue.qualified} hint="Explicit valid status, qualification threshold and freshness recorded" />
+              <Stat label="Rejected / removed" value={counts.queue.rejected} hint="Rejected data purged; status, provider and outcome retained" />
+              <Stat label="Explicit email statuses" value={Object.entries(counts.leads.byEmailStatus).map(([key, n]) => `${key} ${n}`).join(" · ") || "none yet"} hint="valid · invalid · risky · catch_all · unknown · pending · provider_error" />
+              <Stat label="Websites awaiting check" value={counts.businesses.unverified} hint={`Verification expiry ${data.settings.verification_expiry_days ?? "30"} days · min score ${data.settings.qualification_min_score ?? "50"}`} />
             </div>
             <Card
-              title="Two-stage email verification"
-              subtitle="Stage 1: syntax, normalization, junk/disposable checks, DNS/MX. Stage 2: independent DNS/MX recheck + SMTP RCPT signal with a random catch-all probe. Only addresses that pass both stages and belong to a confirmed no-website business are kept. SMTP acceptance is a strong provider signal, not a delivery guarantee."
+              title="Email verification & provider outcomes"
+              subtitle="Statuses are explicit: valid, invalid, risky, catch_all, unknown, pending, provider_error. Built-in DNS/MX + SMTP runs by default; an external HTTP provider is used only when explicitly configured. Syntax/MX alone never counts as mailbox proof; SMTP acceptance is a strong signal, not a delivery guarantee."
             >
               <div className="mb-4 flex flex-wrap gap-2">
                 <button
@@ -879,7 +1712,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                   <table className="w-full min-w-[1040px] text-left text-xs">
                     <thead className="bg-surface-muted text-[11px] text-ink-muted">
                       <tr>
-                        {["Email (staging only)", "Business", "Stage 1", "Stage 2", "Attempts", "Next attempt / reason"].map((header) => (
+                        {["Email (staging only)", "Business", "Status / provider", "Stage 1", "Stage 2", "Attempts", "Next attempt / reason"].map((header) => (
                           <th key={header} className="px-3 py-2.5 font-medium">{header}</th>
                         ))}
                       </tr>
@@ -891,6 +1724,10 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                           <td className="px-3 py-2.5">
                             <p className="font-medium text-ink">{row.business_name}</p>
                             <p className="mt-0.5 text-[10px] text-ink-faint">{[row.city, row.country].filter(Boolean).join(", ") || "—"} · website: {row.website_status}</p>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <Badge tone={toneFor(row.email_status)}>{row.email_status}</Badge>
+                            <p className="mt-1 text-[10px] text-ink-faint">{row.verification_provider ?? "builtin"}{row.verification_outcome ? ` · ${row.verification_outcome}` : ""}</p>
                           </td>
                           <td className="max-w-[190px] px-3 py-2.5">
                             <Badge tone={toneFor(row.stage1_status)}>{row.stage1_status}</Badge>
@@ -941,6 +1778,426 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
           </div>
         ) : null}
 
+        {section === "ai_campaigns" ? (
+          <div className="space-y-5">
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <Stat
+                label="Qualified leads available"
+                value={aiData.availableLeads.toLocaleString()}
+                hint={`${aiData.target.industry} · ${aiData.target.city ? `${aiData.target.city}, ` : ""}${aiData.target.country}`}
+              />
+              <Stat
+                label="Scheduled messages"
+                value={(todayAi?.metrics.queued ?? 0).toLocaleString()}
+                hint="Queued, retrying or sending for the current campaign"
+              />
+              <Stat
+                label="Sent total / today"
+                value={`${(todayAi?.metrics.sent ?? 0).toLocaleString()} / ${(todayAi?.sentToday ?? 0).toLocaleString()}`}
+                hint={`Global allowance today: ${automation.allowance.sentToday}/${sendLimit}`}
+              />
+              <Stat
+                label="Replies / bounces"
+                value={`${(todayAi?.metrics.replied ?? 0).toLocaleString()} / ${(todayAi?.metrics.bounced ?? 0).toLocaleString()}`}
+                hint={`Reply rate ${pct(todayAi?.metrics.replyRate ?? 0)} · bounce rate ${pct(todayAi?.metrics.bounceRate ?? 0)}`}
+              />
+            </div>
+
+            <div className="grid gap-3 rounded-2xl border border-line bg-surface px-4 py-3 text-xs shadow-card sm:grid-cols-3">
+              <div>
+                <p className="text-[10px] uppercase tracking-wide text-ink-faint">Last successful discovery</p>
+                <p className="mt-1 font-medium text-ink">
+                  {data.discovery.lastSuccessfulDiscovery ? fmtDate(data.discovery.lastSuccessfulDiscovery.finished_at ?? data.discovery.lastSuccessfulDiscovery.updated_at) : "No completed job yet"}
+                </p>
+                <p className="mt-0.5 text-[10px] text-ink-faint">
+                  {data.discovery.lastSuccessfulDiscovery ? `Batch progress: ${data.discovery.lastSuccessfulDiscovery.progress?.slice(0, 90) ?? "completed"}` : "Start bulk discovery or wait for the daily workflow."}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] uppercase tracking-wide text-ink-faint">Last successful verification</p>
+                <p className="mt-1 font-medium text-ink">
+                  {data.discovery.lastSuccessfulVerification ? fmtDate(data.discovery.lastSuccessfulVerification.finished_at ?? data.discovery.lastSuccessfulVerification.updated_at) : "No completed job yet"}
+                </p>
+                <p className="mt-0.5 text-[10px] text-ink-faint">Two-stage email verification and cleanup runs through the worker.</p>
+              </div>
+              <div>
+                <p className="text-[10px] uppercase tracking-wide text-ink-faint">Last successful website check</p>
+                <p className="mt-1 font-medium text-ink">
+                  {data.discovery.lastSuccessfulWebsiteQualification ? fmtDate(data.discovery.lastSuccessfulWebsiteQualification.finished_at ?? data.discovery.lastSuccessfulWebsiteQualification.updated_at) : "No completed job yet"}
+                </p>
+                <p className="mt-0.5 text-[10px] text-ink-faint">Independent of email verification; qualified no-website leads enter the outreach pool.</p>
+              </div>
+            </div>
+
+            <Card
+              title="AI Campaigns"
+              subtitle="Today's target industry and market. One subject/body template is generated per day and target, then personalized for each never-contacted qualified lead. Sending always stays inside your Gmail safety limits and ramp."
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={aiData.autopilot ? toneFor("active") : toneFor("pending")}>
+                    <Sparkles className="size-3" /> {aiData.autopilot ? "Autopilot on" : "Manual approval"}
+                  </Badge>
+                  <Button size="sm" variant="secondary" loading={busy === "save_ai_settings"} onClick={() => void handleToggleAutopilot()}>
+                    {aiData.autopilot ? "Switch to manual" : "Enable autopilot"}
+                  </Button>
+                </div>
+              }
+            >
+              <div className="grid gap-5 xl:grid-cols-[1.15fr_1fr]">
+                <div className="rounded-xl border border-line bg-surface-muted p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium uppercase tracking-wide text-ink-faint">Today&apos;s target · {aiData.day}</p>
+                      <p className="mt-1 text-sm font-semibold text-ink">
+                        {aiData.target.industry} · {aiData.target.city ? `${aiData.target.city}, ` : ""}{aiData.target.country}
+                      </p>
+                    </div>
+                    {todayAi ? <Badge tone={toneFor(todayAi.status)}>{todayAi.status}</Badge> : <Badge>not generated</Badge>}
+                  </div>
+
+                  {todayAi ? (
+                    <div className="mt-4">
+                      <p className="text-sm font-semibold text-ink">{todayAi.name}</p>
+                      <p className="mt-1 text-[11px] text-ink-faint">
+                        Generated {fmtDate(todayAi.created_at)} · {todayAi.generation_source === "gemini" ? "Gemini" : "Built-in template"} · {todayAi.ai_provider ?? "template"}/{todayAi.ai_model ?? "built-in"}
+                        {todayAi.approved_at ? ` · approved ${fmtDate(todayAi.approved_at)} by ${todayAi.approved_by ?? "admin"}` : " · awaiting approval"}
+                      </p>
+                      {todayAi.generation_warning ? (
+                        <p className="mt-2 rounded-lg border border-caution-100 bg-caution-50 px-3 py-2 text-[11px] leading-relaxed text-caution-700">
+                          {todayAi.generation_warning}
+                        </p>
+                      ) : null}
+                      <div className="mt-3 rounded-xl border border-line bg-surface p-3">
+                        <p className="text-[10px] font-medium uppercase text-ink-faint">Subject</p>
+                        <p className="mt-1 text-xs font-medium text-ink">{todayAi.templateSubject ?? "—"}</p>
+                        <details className="mt-2">
+                          <summary className="cursor-pointer text-[11px] font-medium text-accent-700">View email template</summary>
+                          <pre className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11px] leading-relaxed text-ink-soft">
+                            {todayAi.templateBody ?? "—"}
+                          </pre>
+                        </details>
+                      </div>
+                      <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+                        <div className="rounded-lg border border-line bg-surface px-2.5 py-2">
+                          <p className="text-ink-faint">Scheduled</p>
+                          <p className="mt-0.5 font-semibold text-ink">{todayAi.metrics.queued}</p>
+                        </div>
+                        <div className="rounded-lg border border-line bg-surface px-2.5 py-2">
+                          <p className="text-ink-faint">Sent today</p>
+                          <p className="mt-0.5 font-semibold text-ink">{todayAi.sentToday}</p>
+                        </div>
+                        <div className="rounded-lg border border-line bg-surface px-2.5 py-2">
+                          <p className="text-ink-faint">Replied</p>
+                          <p className="mt-0.5 font-semibold text-ink">{todayAi.metrics.replied}</p>
+                        </div>
+                        <div className="rounded-lg border border-line bg-surface px-2.5 py-2">
+                          <p className="text-ink-faint">Bounced</p>
+                          <p className="mt-0.5 font-semibold text-ink">{todayAi.metrics.bounced}</p>
+                        </div>
+                      </div>
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          loading={busy === "generate_ai_campaign"}
+                          disabled={busy !== null}
+                          onClick={() => void handleGenerateAi()}
+                          icon={<Sparkles className="size-3.5" />}
+                        >
+                          Generate campaign now
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={busy === "preview_ai_campaign"}
+                          disabled={busy !== null}
+                          onClick={() => void handlePreviewAi(todayAi.id)}
+                          icon={<FileText className="size-3.5" />}
+                        >
+                          Preview campaign
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={busy === "regenerate_ai_campaign"}
+                          disabled={busy !== null}
+                          onClick={() => void handleRegenerateAi(todayAi.id)}
+                        >
+                          Regenerate template
+                        </Button>
+                        {todayAi.status === "draft" ? (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            loading={busy === "approve_ai_campaign"}
+                            disabled={busy !== null}
+                            onClick={() => void handleApproveAi(todayAi.id)}
+                            icon={<CheckCircle2 className="size-3.5" />}
+                          >
+                            Approve campaign
+                          </Button>
+                        ) : null}
+                        {todayAi.status === "active" ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={busy === "set_ai_campaign_status"}
+                            disabled={busy !== null}
+                            onClick={() => void handleAiStatus(todayAi.id, "paused")}
+                            icon={<Pause className="size-3.5" />}
+                          >
+                            Pause sending
+                          </Button>
+                        ) : null}
+                        {todayAi.status === "paused" ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            loading={busy === "set_ai_campaign_status"}
+                            disabled={busy !== null}
+                            onClick={() => void handleAiStatus(todayAi.id, "active")}
+                            icon={<Play className="size-3.5" />}
+                          >
+                            Start sending
+                          </Button>
+                        ) : null}
+                      </div>
+                      {todayAi.status === "draft" ? (
+                        <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">
+                          Draft campaigns do not queue or send messages. Approve to activate, or enable autopilot to approve future drafts automatically.
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div className="mt-4 rounded-xl border border-dashed border-line bg-surface p-4 text-center">
+                      <p className="text-xs text-ink-muted">No AI campaign has been generated for today yet.</p>
+                      <Button
+                        className="mt-3"
+                        size="sm"
+                        variant="primary"
+                        loading={busy === "generate_ai_campaign"}
+                        disabled={busy !== null}
+                        onClick={() => void handleGenerateAi()}
+                        icon={<Sparkles className="size-3.5" />}
+                      >
+                        Generate campaign now
+                      </Button>
+                      <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">
+                        {aiData.autopilot
+                          ? "Autopilot will also generate it automatically when the daily workflow runs."
+                          : "Manual approval mode: it will be saved as a draft for your review."}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <p className="text-xs font-semibold text-ink">Target & AI provider settings</p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-ink-faint">
+                    {aiData.status.note} Environment variables (GEMINI_API_KEY, GEMINI_MODEL, AI_PROVIDER) override saved values.
+                  </p>
+                  <p className="mt-2 rounded-lg border border-line bg-surface-muted px-3 py-2 text-[11px] leading-relaxed text-ink-soft">
+                    Qualification mode: <strong>{data.scheduler.qualificationMode === "any_legitimate" ? "any legitimate business with a verified public email" : "no official website"}</strong>. Generation uses verified prospect facts from the database and records the mode on the campaign; change it under Discovery settings.
+                  </p>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <Field label="Target country">
+                      <select
+                        className={INPUT}
+                        value={aiForm.targetCountry}
+                        onChange={(event) => setAiForm((prev) => ({ ...prev, targetCountry: event.target.value }))}
+                      >
+                        {ALL_COUNTRIES.map((country) => (
+                          <option key={country} value={country}>{country}</option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="Target city (optional)" hint="Blank targets the whole country.">
+                      <input
+                        className={INPUT}
+                        value={aiForm.targetCity}
+                        onChange={(event) => setAiForm((prev) => ({ ...prev, targetCity: event.target.value }))}
+                        placeholder="All cities"
+                      />
+                    </Field>
+                    <Field label="Target industry">
+                      <select
+                        className={INPUT}
+                        value={aiForm.targetIndustry}
+                        onChange={(event) => setAiForm((prev) => ({ ...prev, targetIndustry: event.target.value }))}
+                      >
+                        {!CRAWL_TRADES.includes(aiForm.targetIndustry) && aiForm.targetIndustry ? (
+                          <option value={aiForm.targetIndustry}>{aiForm.targetIndustry}</option>
+                        ) : null}
+                        {CRAWL_TRADES.map((trade) => (
+                          <option key={trade} value={trade}>{trade}</option>
+                        ))}
+                      </select>
+                    </Field>
+                    <div className="sm:col-span-2">
+                      <Field
+                        label="Reusable campaign notes (optional)"
+                        hint="Saved with your settings and reused in every AI generation (max 500 characters). Click Regenerate template to apply changed notes to today's existing campaign."
+                      >
+                        <textarea
+                          className={TEXTAREA}
+                          rows={3}
+                          maxLength={500}
+                          value={aiForm.notes}
+                          onChange={(event) => setAiForm((prev) => ({ ...prev, notes: event.target.value }))}
+                          placeholder="Example: Mention our free website consultation and that we work with local restaurants."
+                        />
+                      </Field>
+                    </div>
+                    <Field label="Campaign goal (optional)" hint="Guidance passed to the AI or fallback safety prompt.">
+                      <input
+                        className={INPUT}
+                        maxLength={300}
+                        value={aiForm.campaignGoal}
+                        onChange={(event) => setAiForm((prev) => ({ ...prev, campaignGoal: event.target.value }))}
+                        placeholder="Start a genuine conversation and invite a short reply"
+                      />
+                    </Field>
+                    <Field label="Campaign constraints (optional)" hint="Must-follow rules, e.g. concise, no fabricated claims, clear opt-out.">
+                      <input
+                        className={INPUT}
+                        maxLength={500}
+                        value={aiForm.campaignConstraints}
+                        onChange={(event) => setAiForm((prev) => ({ ...prev, campaignConstraints: event.target.value }))}
+                        placeholder="No fabricated claims, no pressure, concise"
+                      />
+                    </Field>
+                    <Field label="AI provider" hint="Template provider never makes external requests.">
+                      <select
+                        className={INPUT}
+                        value={aiForm.provider}
+                        onChange={(event) => setAiForm((prev) => ({ ...prev, provider: event.target.value }))}
+                      >
+                        <option value="gemini">Google Gemini</option>
+                        <option value="template">Built-in template only</option>
+                      </select>
+                    </Field>
+                    <Field label="Model">
+                      <input
+                        className={INPUT}
+                        value={aiForm.model}
+                        onChange={(event) => setAiForm((prev) => ({ ...prev, model: event.target.value }))}
+                        placeholder="gemini-2.5-flash"
+                      />
+                    </Field>
+                    <Field
+                      label="Gemini API key"
+                      hint={`${aiData.status.configured ? `Configured (${aiData.status.keySource})` : "Not configured"} — encrypted at rest, never shown again.`}
+                    >
+                      <input
+                        className={INPUT}
+                        type="password"
+                        autoComplete="new-password"
+                        value={aiForm.apiKey}
+                        onChange={(event) => setAiForm((prev) => ({ ...prev, apiKey: event.target.value }))}
+                        placeholder={aiData.status.configured ? "Enter a new key only to replace" : "Paste Gemini API key"}
+                      />
+                    </Field>
+                  </div>
+                  <label className="mt-3 flex items-start gap-2 rounded-xl border border-line bg-surface-muted p-3 text-xs text-ink-soft">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 size-4 accent-[var(--color-accent-600)]"
+                      checked={aiForm.autopilot}
+                      onChange={(event) => setAiForm((prev) => ({ ...prev, autopilot: event.target.checked }))}
+                    />
+                    <span>
+                      <span className="font-medium text-ink">Autopilot</span>
+                      <span className="mt-0.5 block text-[11px] leading-relaxed text-ink-faint">
+                        Automatically generate and activate each day&apos;s campaign. Off means manual approval is required before any messages are queued.
+                      </span>
+                    </span>
+                  </label>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={busy === "save_ai_settings"}
+                      disabled={busy !== null}
+                      onClick={() => void handleSaveAiSettings()}
+                      icon={<Save className="size-3.5" />}
+                    >
+                      Save AI settings
+                    </Button>
+                    {aiData.status.keySource === "admin" ? (
+                      <Button size="sm" variant="ghost" loading={busy === "save_ai_settings"} disabled={busy !== null} onClick={() => void handleClearAiKey()}>
+                        Remove saved key
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            </Card>
+
+            {showPreview && previewToShow ? (
+              <Card
+                title="Personalized preview"
+                subtitle={previewToShow.sample ? "Sample personalization using the current template (no unmatched lead/message yet)." : `Rendered for actual qualified leads/messages in ${previewToShow.campaignName ?? "this campaign"}.`}
+                action={<Button size="sm" variant="ghost" onClick={() => setShowPreview(false)} icon={<X className="size-3.5" />}>Close</Button>}
+              >
+                <div className="space-y-3">
+                  {previewToShow.messages.map((message, index) => (
+                    <div key={`${message.email}-${index}`} className="rounded-xl border border-line bg-surface-muted p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-ink">{message.businessName}</p>
+                        <div className="flex items-center gap-2">
+                          {message.sample ? <Badge tone={toneFor("pending")}>sample</Badge> : null}
+                          <span className="font-mono text-[10px] text-ink-faint">{message.email}</span>
+                        </div>
+                      </div>
+                      <p className="mt-2 text-xs font-medium text-ink">{message.subject}</p>
+                      <pre className="mt-2 whitespace-pre-wrap break-words font-sans text-[11px] leading-relaxed text-ink-soft">{message.body}</pre>
+                    </div>
+                  ))}
+                  {previewToShow.messages.length === 0 ? <p className="text-xs text-ink-muted">Generate a campaign first to preview personalized messages.</p> : null}
+                </div>
+              </Card>
+            ) : null}
+
+            <Card title="Previous campaigns" subtitle="Generated daily campaigns, targets and performance from the outreach ledger.">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[960px] text-left text-xs">
+                  <thead className="bg-surface-muted text-[11px] text-ink-muted">
+                    <tr>
+                      {["Day", "Target", "Status", "Provider", "Scheduled", "Sent", "Replies", "Bounces", "Rates", ""].map((header) => (
+                        <th key={header} className="px-3 py-2.5 font-medium">{header}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {aiData.campaigns.map((campaign) => (
+                      <tr key={campaign.id} className="align-top hover:bg-surface-muted">
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-ink-soft">{campaign.generation_day ?? "—"}</td>
+                        <td className="px-3 py-2.5">
+                          <p className="font-medium text-ink">{campaign.target_industry ?? "—"}</p>
+                          <p className="text-[10px] text-ink-faint">{[campaign.target_city, campaign.target_country].filter(Boolean).join(", ")}</p>
+                        </td>
+                        <td className="px-3 py-2.5"><Badge tone={toneFor(campaign.status)}>{campaign.status}</Badge></td>
+                        <td className="px-3 py-2.5 text-ink-muted">{campaign.generation_source === "gemini" ? "Gemini" : "Template"}<p className="text-[10px] text-ink-faint">{campaign.ai_model ?? "—"}</p></td>
+                        <td className="px-3 py-2.5 text-ink-muted">{campaign.metrics.queued}</td>
+                        <td className="px-3 py-2.5 text-ink-muted">{campaign.metrics.sent}</td>
+                        <td className="px-3 py-2.5 text-ink-muted">{campaign.metrics.replied}</td>
+                        <td className="px-3 py-2.5 text-ink-muted">{campaign.metrics.bounced}</td>
+                        <td className="px-3 py-2.5 text-ink-muted">{pct(campaign.metrics.replyRate)} / {pct(campaign.metrics.bounceRate)}</td>
+                        <td className="px-3 py-2.5">
+                          <Button size="sm" variant="secondary" loading={busy === "preview_ai_campaign"} disabled={busy !== null} onClick={() => void handlePreviewAi(campaign.id)}>
+                            Preview
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {aiData.campaigns.length === 0 ? <p className="px-3 py-8 text-center text-xs text-ink-muted">No AI campaigns yet. Generate one above or let autopilot create it during the daily workflow.</p> : null}
+              </div>
+            </Card>
+          </div>
+        ) : null}
+
         {section === "campaigns" ? (
           <div className="grid gap-5 xl:grid-cols-[1.15fr_1fr]">
             <div className="space-y-5">
@@ -954,7 +2211,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                     icon={<Plus className="size-3.5" />}
                     onClick={() => {
                       const defaultTemplate = data.templates.find((template) => template.active)?.id ?? data.templates[0]?.id ?? "";
-                      setCampaignForm({ campaignId: "", name: "", description: "", templateId: defaultTemplate, dailyLimit: "", status: "active" });
+                      setCampaignForm({ campaignId: "", name: "", description: "", templateId: defaultTemplate, dailyLimit: "", status: "active", qualificationMode: data.scheduler.qualificationMode });
                     }}
                   >
                     New campaign
@@ -962,7 +2219,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                 }
               >
                 <div className="space-y-3">
-                  {data.campaigns.map((campaign) => (
+                  {manualCampaigns.map((campaign) => (
                     <div key={campaign.id} className="rounded-xl border border-line bg-surface-muted p-3.5">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
@@ -987,6 +2244,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                                 templateId: campaign.template_id ?? "",
                                 dailyLimit: campaign.daily_limit === null ? "" : String(campaign.daily_limit),
                                 status: campaign.status,
+                                qualificationMode: campaign.qualification_mode ?? data.scheduler.qualificationMode,
                               })
                             }
                           >
@@ -1011,7 +2269,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                       </div>
                     </div>
                   ))}
-                  {data.campaigns.length === 0 ? <p className="text-xs text-ink-muted">No campaigns yet.</p> : null}
+                  {manualCampaigns.length === 0 ? <p className="text-xs text-ink-muted">No manual campaigns yet.</p> : null}
                 </div>
               </Card>
 
@@ -1044,6 +2302,12 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                       </select>
                     </Field>
                   </div>
+                  <Field label="Qualification mode" hint="Only valid, fresh, deduplicated prospects are eligible in either mode.">
+                    <select className={INPUT} value={campaignForm.qualificationMode} onChange={(event) => setCampaignForm((prev) => ({ ...prev, qualificationMode: event.target.value }))}>
+                      <option value="no_website">No official website (strict legacy mode)</option>
+                      <option value="any_legitimate">Any legitimate business with a verified public email</option>
+                    </select>
+                  </Field>
                 </div>
                 <div className="mt-4 flex flex-wrap gap-2">
                   <Button variant="primary" loading={busy === "save_campaign"} disabled={!campaignForm.name.trim() || !campaignForm.templateId} onClick={() => void handleSaveCampaign()} icon={<Save className="size-3.5" />}>
@@ -1054,7 +2318,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                       variant="ghost"
                       onClick={() => {
                         const defaultTemplate = data.templates.find((template) => template.active)?.id ?? data.templates[0]?.id ?? "";
-                        setCampaignForm({ campaignId: "", name: "", description: "", templateId: defaultTemplate, dailyLimit: "", status: "active" });
+                        setCampaignForm({ campaignId: "", name: "", description: "", templateId: defaultTemplate, dailyLimit: "", status: "active", qualificationMode: data.scheduler.qualificationMode });
                       }}
                     >
                       Cancel edit
@@ -1285,8 +2549,14 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                 <Field label="Maximum daily limit" hint="Hard ceiling; daily limit cannot exceed this (max 50).">
                   <input className={INPUT} type="number" min={1} max={50} value={settingsValue("max_daily_send_limit")} onChange={(event) => setSettingField("max_daily_send_limit", event.target.value)} />
                 </Field>
+                <Field label="Hourly send limit" hint="Hard cap per UTC hour (1–50).">
+                  <input className={INPUT} type="number" min={1} max={50} value={settingsValue("hourly_send_limit")} onChange={(event) => setSettingField("hourly_send_limit", event.target.value)} />
+                </Field>
                 <Field label="Send delay (ms)" hint="Delay between messages (0–60000). 2000 = 2 seconds.">
                   <input className={INPUT} type="number" min={0} max={60000} step={500} value={settingsValue("send_delay_ms")} onChange={(event) => setSettingField("send_delay_ms", event.target.value)} />
+                </Field>
+                <Field label="Max emails per prospect" hint="Configured guard 1–5. The existing duplicate-send ledger still enforces at most one initial outreach per unique email.">
+                  <input className={INPUT} type="number" min={1} max={5} value={settingsValue("max_emails_per_prospect")} onChange={(event) => setSettingField("max_emails_per_prospect", event.target.value)} />
                 </Field>
                 <Field label="Sender name" hint="Used as {{sender_name}} in templates and the From display name.">
                   <input className={INPUT} value={settingsValue("sender_name")} onChange={(event) => setSettingField("sender_name", event.target.value)} placeholder="Aplify" />
@@ -1315,7 +2585,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                 <Field label="Campaign queue target" hint="Scheduled messages kept ready per active campaign (1–300).">
                   <input className={INPUT} type="number" min={1} max={300} value={settingsValue("campaign_daily_queue_target")} onChange={(event) => setSettingField("campaign_daily_queue_target", event.target.value)} />
                 </Field>
-                <Field label="Retention window (days)" hint="Leads, queue rows and message bodies older than this are deleted; suppressions/history remain.">
+                <Field label="Retention window (days)" hint="Expired leads, staging queue rows and message bodies older than this are removed; sent mail, replies, opt-outs, bounces, suppressions and audit history remain.">
                   <input className={INPUT} type="number" min={1} max={90} value={settingsValue("retention_days")} onChange={(event) => setSettingField("retention_days", event.target.value)} />
                 </Field>
                 <div className="flex flex-col justify-center gap-2 rounded-xl border border-line bg-surface-muted p-3">
@@ -1326,6 +2596,14 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                   <label className="flex items-center gap-2 text-xs font-medium text-ink-soft">
                     <input type="checkbox" className="size-4 accent-[var(--color-accent-600)]" checked={settingsValue("send_ramp_enabled") === "true"} onChange={(event) => setSettingField("send_ramp_enabled", event.target.checked ? "true" : "false")} />
                     Conservative sending ramp
+                  </label>
+                  <label className="flex items-center gap-2 text-xs font-medium text-ink-soft">
+                    <input type="checkbox" className="size-4 accent-[var(--color-accent-600)]" checked={settingsValue("sending_enabled") !== "false"} onChange={(event) => setSettingField("sending_enabled", event.target.checked ? "true" : "false")} />
+                    Sending enabled
+                  </label>
+                  <label className="flex items-center gap-2 text-xs font-medium text-ink-soft">
+                    <input type="checkbox" className="size-4 accent-[var(--color-accent-600)]" checked={settingsValue("deliverability_guard_enabled") !== "false"} onChange={(event) => setSettingField("deliverability_guard_enabled", event.target.checked ? "true" : "false")} />
+                    Deliverability guard
                   </label>
                   <Field label="Current ramp limit" hint="Starts here; +5 after 7 healthy days, capped by daily limit.">
                     <input className={INPUT} type="number" min={1} max={50} value={settingsValue("ramp_current_limit")} onChange={(event) => setSettingField("ramp_current_limit", event.target.value)} />
@@ -1354,12 +2632,21 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
               <Stat label="Bounced" value={counts.outreach.bounced} hint={`Rate ${pct(automation.safety.bounceRate)} over 30 days`} />
               <Stat label="Unsubscribed / failed" value={`${counts.outreach.unsubscribed} / ${counts.outreach.failedPermanent}`} hint="Suppressed addresses are never contacted again" />
             </div>
+            <Card title="Reply classifications" subtitle="Replies are linked to prospect/campaign, follow-ups pause, opt-outs suppress immediately, and meaningful replies notify.">
+              <div className="flex flex-wrap gap-1.5">
+                {["interested", "not_interested", "info_request", "referral", "out_of_office", "unsubscribe", "other"].map((label) => (
+                  <Badge key={label} tone={label === "interested" ? toneFor("active") : label === "unsubscribe" ? toneFor("unsubscribed") : undefined}>
+                    {label.replaceAll("_", " ")}: {counts.outreach.repliesByClassification[label] ?? 0}
+                  </Badge>
+                ))}
+              </div>
+            </Card>
             <Card title="Outreach history" subtitle="Permanent minimal ledger keyed by email + business identity. Kept across retention cleanup and checked before any new send.">
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[1000px] text-left text-xs">
+                <table className="w-full min-w-[1100px] text-left text-xs">
                   <thead className="bg-surface-muted text-[11px] text-ink-muted">
                     <tr>
-                      {["Status", "Recipient / business", "Subject", "Sent", "Replied", "Bounced", "Campaign / error"].map((header) => (
+                      {["Status", "Recipient / business", "Subject", "Reply classification", "Sent", "Replied", "Bounced", "Campaign / error"].map((header) => (
                         <th key={header} className="px-3 py-2.5 font-medium">{header}</th>
                       ))}
                     </tr>
@@ -1373,6 +2660,10 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                           <p className="mt-0.5 text-[10px] text-ink-faint">{row.business_name ?? row.business_key}</p>
                         </td>
                         <td className="max-w-[280px] px-3 py-2.5 text-ink-soft">{row.subject ?? "—"}</td>
+                        <td className="max-w-[200px] px-3 py-2.5">
+                          {row.reply_classification ? <Badge tone={row.reply_classification === "interested" ? toneFor("active") : undefined}>{row.reply_classification.replaceAll("_", " ")}</Badge> : <span className="text-ink-faint">—</span>}
+                          {row.reply_excerpt ? <p className="mt-1 line-clamp-2 break-words text-[10px] leading-relaxed text-ink-faint">{row.reply_excerpt}</p> : null}
+                        </td>
                         <td className="px-3 py-2.5 text-ink-muted">{fmtDate(row.sent_at)}</td>
                         <td className="px-3 py-2.5 text-ink-muted">{fmtDate(row.replied_at)}</td>
                         <td className="px-3 py-2.5 text-ink-muted">{fmtDate(row.bounced_at)}</td>
@@ -1424,7 +2715,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
               <Stat label="Database" value={data.database.kind === "remote" ? "Turso (remote)" : "SQLite (local)"} hint={data.database.label} />
               <Stat label="Worker heartbeat" value={fmtRelative(data.automation.workerHeartbeatAt)} hint={data.automation.workerHeartbeatId ?? "No worker heartbeat yet"} />
               <Stat label="Job queue" value={`${data.jobSummary.pending + data.jobSummary.running}`} hint={`${data.jobSummary.pending} pending · ${data.jobSummary.running} running · ${data.jobSummary.failed} failed`} />
-              <Stat label="Last successful run" value={fmtDate(data.automation.lastSuccessfulRunAt)} hint={data.automation.lastCronAt ? `Last cron trigger ${fmtDate(data.automation.lastCronAt)} · day ${data.automation.lastCronDay ?? "—"}` : "Cron has not pinged yet"} />
+              <Stat label="Next automation cycle" value={fmtDate(data.scheduler.nextRunAt)} hint={`Every ${data.scheduler.cycleHours}h · window ${data.scheduler.windowMinutes}m · last ${data.scheduler.lastCycleStatus ?? "never"}${data.scheduler.consecutiveFailures ? ` · ${data.scheduler.consecutiveFailures} consecutive failure(s)` : ""}`} />
             </div>
             <Card
               title="System health"
@@ -1439,7 +2730,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
                 <div className="rounded-xl border border-line bg-surface-muted p-3">
                   <p className="text-[11px] font-medium text-ink-muted uppercase">Daily cron</p>
                   <p className="mt-1.5 break-all font-mono text-[11px] text-ink-soft">GET/POST /api/cron/daily</p>
-                  <p className="mt-1 text-[10px] leading-relaxed text-ink-faint">Header: Authorization: Bearer $CRON_SECRET. Idempotent per UTC day; safe to ping repeatedly. Recommended 06:00 UTC.</p>
+                  <p className="mt-1 text-[10px] leading-relaxed text-ink-faint">Header: Authorization: Bearer $CRON_SECRET. Enqueues the current idempotent 12h automation cycle (safe to ping repeatedly). Schedule every 12h or daily; worker endpoint drains the bounded work.</p>
                 </div>
                 <div className="rounded-xl border border-line bg-surface-muted p-3">
                   <p className="text-[11px] font-medium text-ink-muted uppercase">Worker cron</p>
@@ -1469,9 +2760,34 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
 
             <div className="grid gap-5 xl:grid-cols-[1.3fr_1fr]">
               <Card title="Job queue" subtitle="Leases prevent double processing. Expired leases are recovered automatically; transient failures retry with exponential backoff.">
-                <JobsTable jobs={data.jobs} busy={busy} onRetry={(jobId) => void act("retry_job", { jobId })} />
+                <JobsTable
+                  jobs={data.jobs}
+                  busy={busy}
+                  onRetry={(jobId) => void act("retry_job", { jobId })}
+                  onAction={(action, jobId) => void handleJobAction(action, jobId)}
+                />
               </Card>
               <div className="space-y-5">
+                <Card title="Scheduler cycles" subtitle="Persisted cycle checkpoints, heartbeat and last-success tracking; failures notify after repeated failure.">
+                  <div className="scroll-slim max-h-52 overflow-y-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-surface-muted text-[11px] text-ink-muted">
+                        <tr><th className="px-2 py-2 font-medium">Cycle</th><th className="px-2 py-2 font-medium">Status</th><th className="px-2 py-2 font-medium">Trigger</th><th className="px-2 py-2 font-medium">Started</th></tr>
+                      </thead>
+                      <tbody className="divide-y divide-line">
+                        {data.scheduler.cycles.map((cycle) => (
+                          <tr key={cycle.cycle_key}>
+                            <td className="px-2 py-2 font-mono text-[11px] text-ink-soft">{cycle.cycle_key}</td>
+                            <td className="px-2 py-2"><Badge tone={toneFor(cycle.status)}>{cycle.status}</Badge></td>
+                            <td className="px-2 py-2 text-ink-muted">{cycle.triggered_by ?? "—"}</td>
+                            <td className="px-2 py-2 text-ink-muted">{fmtDate(cycle.started_at)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {data.scheduler.cycles.length === 0 ? <p className="px-2 py-3 text-xs text-ink-faint">No automation cycles recorded yet.</p> : null}
+                  </div>
+                </Card>
                 <Card title="Cron runs" subtitle="Recorded per day and source; repeated pings update the existing day row.">
                   <div className="scroll-slim max-h-60 overflow-y-auto">
                     <table className="w-full text-left text-xs">
@@ -1510,12 +2826,23 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
             </div>
           </div>
         ) : null}
+        </main>
       </div>
     </div>
   );
 }
 
-function JobsTable({ jobs, busy, onRetry }: { jobs: JobRow[]; busy: string | null; onRetry: (jobId: string) => void }) {
+function JobsTable({
+  jobs,
+  busy,
+  onRetry,
+  onAction,
+}: {
+  jobs: JobRow[];
+  busy: string | null;
+  onRetry: (jobId: string) => void;
+  onAction?: (action: "pause_job" | "resume_job" | "cancel_job", jobId: string) => void;
+}) {
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[960px] text-left text-xs">
@@ -1544,11 +2871,33 @@ function JobsTable({ jobs, busy, onRetry }: { jobs: JobRow[]; busy: string | nul
                 {!job.progress && !job.last_error ? <span className="text-ink-faint">—</span> : null}
               </td>
               <td className="px-3 py-2.5">
-                {job.status === "failed" ? (
-                  <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => onRetry(job.id)}>
-                    Retry
-                  </Button>
-                ) : null}
+                <div className="flex flex-wrap gap-1.5">
+                  {job.status === "failed" ? (
+                    <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => onRetry(job.id)}>
+                      Retry
+                    </Button>
+                  ) : null}
+                  {onAction && ["pending", "running"].includes(job.status) ? (
+                    <>
+                      <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => onAction("pause_job", job.id)}>
+                        Pause
+                      </Button>
+                      <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => onAction("cancel_job", job.id)}>
+                        Cancel
+                      </Button>
+                    </>
+                  ) : null}
+                  {onAction && job.status === "paused" ? (
+                    <>
+                      <Button size="sm" variant="primary" disabled={busy !== null} onClick={() => onAction("resume_job", job.id)}>
+                        Resume
+                      </Button>
+                      <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => onAction("cancel_job", job.id)}>
+                        Cancel
+                      </Button>
+                    </>
+                  ) : null}
+                </div>
               </td>
             </tr>
           ))}

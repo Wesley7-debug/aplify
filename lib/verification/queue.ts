@@ -11,6 +11,20 @@ import {
 } from "@/lib/db";
 import { stage1Verify, stage2Verify, type StageResult, type VerificationDeps } from "@/lib/verification/stages";
 import { isRoleAddress } from "@/lib/osm/email";
+import {
+  getProspectProgress,
+  getQualificationMinScore,
+  getQualificationMode,
+  getVerificationExpiryDays,
+  updateProspectMilestone,
+} from "@/lib/autonomy";
+import { notify } from "@/lib/notifications";
+import {
+  runExternalVerificationProvider,
+  statusFromSmtpOutcome,
+  statusFromStageReason,
+  type EmailVerificationStatus,
+} from "@/lib/verification/provider";
 
 /**
  * Persistent two-stage verification worker.
@@ -33,6 +47,10 @@ export interface QueueRow {
   stage2_status: string;
   stage2_result: string | null;
   final_status: string;
+  email_status: string;
+  verification_provider: string | null;
+  verification_outcome: string | null;
+  verified_at: string | null;
   rejection_reason: string | null;
   attempts: number;
   stage2_attempts: number;
@@ -110,6 +128,10 @@ async function release(rowId: number, patch: {
   stage2_result?: string | null;
   stage2_at?: string | null;
   final_status?: string;
+  email_status?: string;
+  verification_provider?: string | null;
+  verification_outcome?: string | null;
+  verified_at?: string | null;
   rejection_reason?: string | null;
   attempts?: number;
   stage2_attempts?: number;
@@ -126,6 +148,10 @@ async function release(rowId: number, patch: {
     ["stage2_result", "stage2_result"],
     ["stage2_at", "stage2_at"],
     ["final_status", "final_status"],
+    ["email_status", "email_status"],
+    ["verification_provider", "verification_provider"],
+    ["verification_outcome", "verification_outcome"],
+    ["verified_at", "verified_at"],
     ["rejection_reason", "rejection_reason"],
     ["attempts", "attempts"],
     ["stage2_attempts", "stage2_attempts"],
@@ -164,6 +190,7 @@ interface BusinessRow {
   website: string | null;
   website_status: string;
   website_evidence: string | null;
+  enrichment_status: string;
   archived_at: string | null;
 }
 
@@ -189,6 +216,12 @@ async function reject(
   stage: 1 | 2,
   result: StageResult | null,
   reason: string,
+  meta: {
+    emailStatus?: EmailVerificationStatus | string;
+    provider?: string | null;
+    outcome?: string | null;
+    checkedAt?: string | null;
+  } = {},
 ): Promise<"rejected"> {
   const now = nowIso();
   const businessRows = await query<{ name: string }>(
@@ -199,9 +232,20 @@ async function reject(
   await batch([
     {
       sql: `INSERT INTO verification_rejections
-        (business_id, business_name, stage, reason, detail, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)`,
-      args: [row.business_id, businessName, stage, reason, result?.reason ?? reason, now],
+        (business_id, business_name, stage, reason, detail, email_status, verification_provider, verification_outcome, checked_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        row.business_id,
+        businessName,
+        stage,
+        reason,
+        result?.reason ?? reason,
+        meta.emailStatus ?? row.email_status ?? "unknown",
+        meta.provider ?? row.verification_provider ?? "builtin",
+        meta.outcome ?? row.verification_outcome ?? reason,
+        meta.checkedAt ?? now,
+        now,
+      ],
     },
     {
       sql: "DELETE FROM email_verification_queue WHERE id = ?",
@@ -219,7 +263,7 @@ async function processRow(
 ): Promise<{ outcome: "qualified" | "rejected" | "retried" | "skipped"; reason?: string }> {
   const businessRows = await query<BusinessRow>(
     `SELECT id, business_key, name, category, trade_key, city, region, country,
-            source, source_url, website, website_status, website_evidence, archived_at
+            source, source_url, website, website_status, website_evidence, enrichment_status, archived_at
      FROM businesses WHERE id = ? LIMIT 1`,
     [row.business_id],
   );
@@ -228,15 +272,27 @@ async function processRow(
     await reject(row, 1, null, "business_missing_or_archived");
     return { outcome: "rejected", reason: "business_missing_or_archived" };
   }
+  const mode = await getQualificationMode();
   if (business.website && business.website_status === "unverified") {
     // Wait for the website qualification job to decide whether this is an official site.
     const retryAt = new Date(Date.now() + 60_000).toISOString();
     await release(row.id, { next_attempt_at: retryAt });
     return { outcome: "skipped", reason: "awaiting_website_qualification" };
   }
-  if (business.website_status === "has_website") {
+  if (business.website_status === "has_website" && mode === "no_website") {
     await reject(row, 1, null, "business_has_official_website");
     return { outcome: "rejected", reason: "business_has_official_website" };
+  }
+  if (
+    mode === "any_legitimate" &&
+    business.website_status === "has_website" &&
+    business.enrichment_status === "pending"
+  ) {
+    // Let the contact-page research job inspect the official website first so
+    // discovered addresses compete with any listing email.
+    const retryAt = new Date(Date.now() + 60_000).toISOString();
+    await release(row.id, { next_attempt_at: retryAt });
+    return { outcome: "skipped", reason: "awaiting_website_enrichment" };
   }
 
   const maxAttempts = Math.max(1, await getNumberSetting("verification_max_attempts", 3));
@@ -254,6 +310,7 @@ async function processRow(
         stage1_result: summarizeStage(stage1Result),
         stage1_at: now,
         attempts: row.attempts + 1,
+        email_status: "pending",
         last_error: null,
       });
       row.stage1_status = "passed";
@@ -265,12 +322,19 @@ async function processRow(
         attempts,
         stage1_result: summarizeStage(stage1Result),
         stage1_at: now,
+        email_status: "pending",
         next_attempt_at: new Date(Date.now() + backoffMs(attempts)).toISOString(),
         last_error: stage1Result.reason,
       });
       return { outcome: "retried", reason: stage1Result.reason ?? "stage1_retry" };
     } else {
-      await reject(row, 1, stage1Result, stage1Result.reason ?? "stage1_failed");
+      const emailStatus = statusFromStageReason(stage1Result.reason);
+      await reject(row, 1, stage1Result, stage1Result.reason ?? "stage1_failed", {
+        emailStatus,
+        provider: "builtin",
+        outcome: "stage1_failed",
+        checkedAt: now,
+      });
       return { outcome: "rejected", reason: stage1Result.reason ?? "stage1_failed" };
     }
   }
@@ -280,9 +344,45 @@ async function processRow(
   }
 
   if (row.stage2_status === "pending") {
-    const stage2Result = await stage2Verify(row.email, deps);
     const stage2Attempts = row.stage2_attempts + 1;
     const now2 = nowIso();
+    let providerName = "builtin";
+    let outcome = "unknown";
+    let method = "dns_mx+smtp_rcpt";
+    let stage2Result: StageResult;
+    let emailStatus: EmailVerificationStatus = "unknown";
+
+    const external = await runExternalVerificationProvider(row.email);
+    if (external) {
+      providerName = external.provider;
+      outcome = external.outcome;
+      emailStatus = external.status;
+      method = `dns_mx+provider:${external.provider}`;
+      stage2Result =
+        external.status === "valid"
+          ? {
+              passed: true,
+              retryable: false,
+              reason: null,
+              checks: { provider: external.provider, outcome: external.outcome, result: external.detail },
+            }
+          : {
+              passed: false,
+              retryable: external.retryable,
+              reason:
+                external.status === "provider_error"
+                  ? `Verification provider error (${external.outcome}).`
+                  : `Verification provider returned ${external.status} (${external.outcome}).`,
+              checks: { provider: external.provider, outcome: external.outcome, result: external.detail },
+            };
+    } else {
+      stage2Result = await stage2Verify(row.email, deps);
+      const smtp = stage2Result.checks.smtp as { outcome?: string } | undefined;
+      const smtpOutcome = smtp?.outcome;
+      outcome = smtpOutcome ?? (stage2Result.passed ? "accepted" : "failed");
+      emailStatus = statusFromSmtpOutcome(smtpOutcome, stage2Result.passed, stage2Result.retryable);
+    }
+
     if (stage2Result.passed) {
       // Final qualification checks before inserting into the qualified leads table.
       // Re-check website status because website qualification may have finished
@@ -297,16 +397,21 @@ async function processRow(
         [row.business_id],
       );
       if (!currentBusiness[0] || currentBusiness[0].archived_at) {
-        await reject(row, 2, stage2Result, "business_missing_or_archived");
+        await reject(row, 2, stage2Result, "business_missing_or_archived", { emailStatus, provider: providerName, outcome, checkedAt: now2 });
         return { outcome: "rejected", reason: "business_missing_or_archived" };
       }
-      if (currentBusiness[0].website_status !== "no_website") {
-        await reject(row, 2, stage2Result, "business_has_official_website");
+      const currentMode = await getQualificationMode();
+      if (currentMode === "no_website" && currentBusiness[0].website_status !== "no_website") {
+        await reject(row, 2, stage2Result, "business_has_official_website", { emailStatus, provider: providerName, outcome, checkedAt: now2 });
         return { outcome: "rejected", reason: "business_has_official_website" };
+      }
+      if (!["no_website", "has_website"].includes(currentBusiness[0].website_status)) {
+        await reject(row, 2, stage2Result, "business_website_unverified", { emailStatus, provider: providerName, outcome, checkedAt: now2 });
+        return { outcome: "rejected", reason: "business_website_unverified" };
       }
       const suppression = await query<{ email: string }>("SELECT email FROM suppressions WHERE email = ? LIMIT 1", [row.email]);
       if (suppression.length > 0) {
-        await reject(row, 2, stage2Result, "email_is_suppressed");
+        await reject(row, 2, stage2Result, "email_is_suppressed", { emailStatus, provider: providerName, outcome, checkedAt: now2 });
         return { outcome: "rejected", reason: "email_is_suppressed" };
       }
       const existingLead = await query<{ id: string }>(
@@ -314,7 +419,7 @@ async function processRow(
         [row.email, row.business_id],
       );
       if (existingLead.length > 0) {
-        await reject(row, 2, stage2Result, "duplicate_lead");
+        await reject(row, 2, stage2Result, "duplicate_lead", { emailStatus, provider: providerName, outcome, checkedAt: now2 });
         return { outcome: "rejected", reason: "duplicate_lead" };
       }
       const history = await query<{ id: number }>(
@@ -322,12 +427,36 @@ async function processRow(
         [row.email, business.business_key],
       );
       if (history.length > 0) {
-        await reject(row, 2, stage2Result, "already_contacted_or_suppressed");
+        await reject(row, 2, stage2Result, "already_contacted_or_suppressed", { emailStatus, provider: providerName, outcome, checkedAt: now2 });
         return { outcome: "rejected", reason: "already_contacted_or_suppressed" };
       }
 
+      const isRole = isRoleAddress(row.email);
+      const score =
+        55 +
+        (business.category || business.trade_key ? 10 : 0) +
+        (business.city ? 10 : 0) +
+        (business.country ? 10 : 0) +
+        (business.source_url ? 5 : 0) +
+        (business.website_status === "has_website" || business.website_evidence ? 5 : 0) +
+        (isRole ? 0 : 5);
+      const minScore = Math.max(
+        Math.round(await getNumberSetting("verification_min_score", 0)),
+        await getQualificationMinScore(),
+      );
+      if (score < minScore) {
+        await reject(row, 2, stage2Result, "qualification_score_below_threshold", {
+          emailStatus: "valid",
+          provider: providerName,
+          outcome,
+          checkedAt: now2,
+        });
+        return { outcome: "rejected", reason: "qualification_score_below_threshold" };
+      }
+
       const qualifiedAt = nowIso();
-      const expiresAt = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString();
+      const expiryDays = await getVerificationExpiryDays();
+      const expiresAt = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000).toISOString();
       const leadId = `lead_${randomUUID()}`;
       const statements: Statement[] = [
         {
@@ -336,17 +465,18 @@ async function processRow(
             verification_method, confidence, stage1_summary, stage2_summary,
             business_name, category, trade_key, city, region, country, source, source_url,
             website, website_status, website_evidence,
+            email_status, qualification_score, verification_provider, verified_at, verification_expires_at,
             status, qualified_at, expires_at, created_at, updated_at
-          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'active', ?,?,?,?)`,
+          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'active', ?,?,?,?)`,
           args: [
             leadId,
             business.id,
             business.business_key,
             row.email,
             row.source,
-            isRoleAddress(row.email) ? 1 : 0,
+            isRole ? 1 : 0,
             row.email_domain,
-            "dns_mx+smtp_rcpt",
+            method,
             "high",
             row.stage1_result,
             summarizeStage(stage2Result),
@@ -361,6 +491,11 @@ async function processRow(
             business.website,
             business.website_status,
             business.website_evidence,
+            "valid",
+            score,
+            providerName,
+            qualifiedAt,
+            expiresAt,
             qualifiedAt,
             expiresAt,
             qualifiedAt,
@@ -382,9 +517,9 @@ async function processRow(
         await batch([
           {
             sql: `INSERT INTO verification_rejections
-              (business_id, business_name, stage, reason, detail, created_at)
-              VALUES (?, ?, 2, 'duplicate_lead', ?, ?)`,
-            args: [business.id, business.name, stage2Result.reason ?? "duplicate_lead", nowIso()],
+              (business_id, business_name, stage, reason, detail, email_status, verification_provider, verification_outcome, checked_at, created_at)
+              VALUES (?, ?, 2, 'duplicate_lead', ?, 'valid', ?, ?, ?, ?)`,
+            args: [business.id, business.name, stage2Result.reason ?? "duplicate_lead", providerName, outcome, now2, nowIso()],
           },
         ]);
         await incrementSetting("verification_rejected_total", 1);
@@ -393,21 +528,47 @@ async function processRow(
       }
       await incrementSetting("verification_qualified_total", 1);
       await purgeBusinessIfResolved(business.id);
+      const milestone = await updateProspectMilestone();
+      if (milestone.newlyReached) {
+        const progress = await getProspectProgress();
+        await notify({
+          type: "milestone",
+          title: `${progress.target.toLocaleString()} qualified prospects reached`,
+          message: `The database now contains ${progress.qualified.toLocaleString()} qualified, verified, deduplicated prospects. Discovery continues to find replacements and additional prospects.`,
+          dedupeKey: `milestone:${progress.target}`,
+          data: { target: progress.target, qualified: progress.qualified },
+        });
+      }
       return { outcome: "qualified" };
     }
 
     if (stage2Result.retryable && stage2Attempts < maxAttempts) {
+      const retryEmailStatus = emailStatus === "unknown" && !external ? "pending" : emailStatus;
       await release(row.id, {
         stage2_attempts: stage2Attempts,
         stage2_result: summarizeStage(stage2Result),
         stage2_at: now2,
+        email_status: retryEmailStatus,
+        verification_provider: providerName,
+        verification_outcome: outcome,
         next_attempt_at: new Date(Date.now() + backoffMs(stage2Attempts)).toISOString(),
         last_error: stage2Result.reason,
       });
       return { outcome: "retried", reason: stage2Result.reason ?? "stage2_retry" };
     }
-    await reject(row, 2, stage2Result, stage2Result.reason ?? "stage2_failed");
-    return { outcome: "rejected", reason: stage2Result.reason ?? "stage2_failed" };
+    const rejectReason =
+      providerName !== "builtin" && emailStatus === "provider_error"
+        ? "provider_error"
+        : providerName !== "builtin"
+          ? `verification_${emailStatus}`
+          : stage2Result.reason ?? "stage2_failed";
+    await reject(row, 2, stage2Result, rejectReason, {
+      emailStatus,
+      provider: providerName,
+      outcome,
+      checkedAt: now2,
+    });
+    return { outcome: "rejected", reason: rejectReason };
   }
 
   return { outcome: "skipped", reason: "already_processed" };

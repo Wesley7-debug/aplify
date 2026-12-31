@@ -4,6 +4,7 @@ import { CRAWL_PLACES, CRAWL_TRADES, type CrawlPlace } from "@/lib/crawler/confi
 import { buildTileQuery, queryOverpass, tilesFor, type Bbox, type OverpassElement } from "@/lib/crawler/overpass";
 import { firstEmail, normalizeEmail } from "@/lib/osm/email";
 import { humanizeCategory, matchAudience, tradeKeyForFilters } from "@/lib/osm/tags";
+import { findCountry } from "@/lib/discovery/catalog";
 
 export interface DiscoveryCursor {
   tradeIndex: number;
@@ -14,10 +15,7 @@ export interface DiscoveryCursor {
 
 export function countryCodeOf(country: string | null | undefined): string | null {
   if (!country) return null;
-  if (country === "Nigeria") return "NG";
-  if (country === "United States") return "US";
-  if (country === "United Kingdom") return "GB";
-  return null;
+  return findCountry(country)?.code ?? null;
 }
 
 function normalizeWebsite(value: string | undefined): string | null {
@@ -96,6 +94,9 @@ export async function saveDiscoveryCursor(cursor: DiscoveryCursor): Promise<void
 export interface DailyDiscoveryOptions {
   jobId?: string | null;
   cursor: DiscoveryCursor;
+  /** Restrict a bulk run to a chosen set of places/trades. Defaults to the full rotation. */
+  places?: CrawlPlace[];
+  trades?: string[];
   deadline: number;
   queryBudget?: number;
   maxRecords?: number;
@@ -126,6 +127,8 @@ export interface DailyDiscoverySummary {
 export async function runDailyDiscovery(options: DailyDiscoveryOptions): Promise<DailyDiscoverySummary> {
   const queryBudget = Math.max(1, options.queryBudget ?? 4);
   const maxRecords = Math.max(1, options.maxRecords ?? 120);
+  const places = options.places && options.places.length > 0 ? options.places : CRAWL_PLACES;
+  const trades = options.trades && options.trades.length > 0 ? options.trades : CRAWL_TRADES;
   const cursor: DiscoveryCursor = { ...options.cursor };
   const summary: DailyDiscoverySummary = {
     queries: 0,
@@ -146,12 +149,12 @@ export async function runDailyDiscovery(options: DailyDiscoveryOptions): Promise
       summary.stopped = true;
       break;
     }
-    const trade = CRAWL_TRADES[cursor.tradeIndex % CRAWL_TRADES.length] ?? CRAWL_TRADES[0];
-    const place = CRAWL_PLACES[cursor.placeIndex % CRAWL_PLACES.length] ?? CRAWL_PLACES[0];
+    const trade = trades[cursor.tradeIndex % trades.length] ?? trades[0];
+    const place = places[cursor.placeIndex % places.length] ?? places[0];
     if (!trade || !place) break;
     const match = matchAudience(trade);
     if (match.filters.length === 0) {
-      advanceCursor(cursor, 1);
+      advanceCursor(cursor, 1, places.length, trades.length);
       await options.saveCursor(cursor);
       continue;
     }
@@ -198,14 +201,14 @@ export async function runDailyDiscovery(options: DailyDiscoveryOptions): Promise
         emailsStaged: summary.emailsStaged,
       });
       summary.queries += 1;
-      advanceCursor(cursor, grid.length);
+      advanceCursor(cursor, grid.length, places.length, trades.length);
       await options.saveCursor(cursor);
     } catch (error) {
       summary.errors += 1;
       const message = error instanceof Error ? error.message : String(error);
       options.log?.("warn", `Discovery query failed for ${trade} in ${place.name}: ${message}`);
       summary.queries += 1;
-      advanceCursor(cursor, grid.length);
+      advanceCursor(cursor, grid.length, places.length, trades.length);
       await options.saveCursor(cursor);
     }
   }
@@ -214,14 +217,14 @@ export async function runDailyDiscovery(options: DailyDiscoveryOptions): Promise
   return summary;
 }
 
-function advanceCursor(cursor: DiscoveryCursor, tileCount: number): void {
+function advanceCursor(cursor: DiscoveryCursor, tileCount: number, placeCount: number, tradeCount: number): void {
   cursor.tileIndex += 1;
   if (cursor.tileIndex >= tileCount) {
     cursor.tileIndex = 0;
     cursor.placeIndex += 1;
-    if (cursor.placeIndex >= CRAWL_PLACES.length) {
+    if (cursor.placeIndex >= placeCount) {
       cursor.placeIndex = 0;
-      cursor.tradeIndex = (cursor.tradeIndex + 1) % CRAWL_TRADES.length;
+      cursor.tradeIndex = (cursor.tradeIndex + 1) % tradeCount;
     }
   }
 }
