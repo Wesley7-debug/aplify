@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { KeyRound, Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,27 @@ export default function AdminLoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [checking, setChecking] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/admin/status", { cache: "no-store" })
+      .then((response) => response.json())
+      .then((data: { setupRequired?: boolean }) => {
+        if (!active) return;
+        if (data.setupRequired) {
+          router.replace("/admin/setup");
+          return;
+        }
+        setChecking(false);
+      })
+      .catch(() => {
+        if (active) setChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [router]);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -23,8 +44,12 @@ export default function AdminLoginPage() {
       });
       if (!response.ok) {
         const data = (await response.json().catch(() => null)) as
-          | { error?: { message?: string } }
+          | { error?: { message?: string; setupRequired?: boolean } }
           | null;
+        if (data?.error?.setupRequired) {
+          router.replace("/admin/setup");
+          return;
+        }
         throw new Error(data?.error?.message ?? "Could not sign in.");
       }
       router.replace("/admin");
@@ -34,6 +59,14 @@ export default function AdminLoginPage() {
     } finally {
       setLoading(false);
     }
+  }
+
+  if (checking) {
+    return (
+      <div className="mx-auto flex min-h-[70vh] w-full max-w-sm items-center px-4">
+        <p className="text-sm text-ink-muted">Checking setup status...</p>
+      </div>
+    );
   }
 
   return (
@@ -47,8 +80,7 @@ export default function AdminLoginPage() {
         </span>
         <h1 className="text-[19px] font-bold tracking-[-0.01em] text-ink">Admin sign in</h1>
         <p className="mt-1 text-[13px] leading-relaxed text-ink-muted">
-          Enter the password from <code className="font-mono text-[12px]">ADMIN_PASSWORD</code> to
-          open your private prospecting workspace.
+          Enter your owner password to open your private prospecting workspace.
         </p>
 
         <label className="mt-5 block text-[12px] font-medium text-ink-muted" htmlFor="password">

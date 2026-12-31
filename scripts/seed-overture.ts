@@ -12,89 +12,19 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { DuckDBConnection } from "@duckdb/node-api";
-import {
-  closeDb,
-  countBusinesses,
-  countWithEmail,
-  ensureDb,
-  upsertBusinesses,
-  type BusinessUpsert,
-} from "../lib/db";
+import { closeDb, ensureDb, query } from "../lib/db";
+import { ingestCandidates, type DiscoveredCandidate } from "../lib/ingest";
 import { humanizeCategory, normalizeTradeKey } from "../lib/osm/tags";
 import { normalizeEmail } from "../lib/osm/email";
-import type { ConfidenceLevel } from "../lib/types";
+import {
+  NON_COMMERCIAL_CATEGORIES as NON_COMMERCIAL,
+  TRADE_BY_CATEGORY,
+} from "../lib/discovery/categories";
 
 const PLACES = "data/overture-[0-9]*.parquet";
 const STATE_BOUNDARIES_URL =
   "https://github.com/wmgeolab/geoBoundaries/raw/9469f09/releaseData/gbOpen/NGA/ADM1/geoBoundaries-NGA-ADM1_simplified.geojson";
 const STATE_BOUNDARIES_CACHE = "data/nigeria-states.geojson";
-
-const NON_COMMERCIAL = [
-  "religious_organization",
-  "christian_place_of_worship",
-  "place_of_worship",
-  "place_of_learning",
-  "education",
-  "college_university",
-  "high_school",
-  "elementary_school",
-  "specialty_school",
-  "educational_service",
-  "government_office",
-  "civic_organization",
-  "social_or_community_service",
-  "historic_site",
-  "arts_and_entertainment",
-  "public_and_government",
-];
-
-/** Overture categories mapped onto the trade keys the search UI already uses. */
-const TRADE_BY_CATEGORY: Record<string, string> = {
-  restaurant: "restaurant",
-  casual_eatery: "restaurant",
-  fast_food_restaurant: "fast-food",
-  bar: "bar",
-  lounge: "bar",
-  hotel: "hotel",
-  lodging: "hotel",
-  fashion_and_apparel_store: "clothes",
-  electronics_store: "electronics",
-  pharmacy_and_drug_store: "pharmacy",
-  hospital: "hospital",
-  health_care: "clinic",
-  personal_or_beauty_service: "beauty",
-  personal_care_and_beauty_store: "beauty",
-  wellness_service: "spa",
-  real_estate_service: "estate-agent",
-  professional_service: "company",
-  corporate_or_business_office: "company",
-  shopping: "convenience",
-  shopping_mall: "mall",
-  food_and_beverage_store: "supermarket",
-  hardware_home_and_garden_store: "hardware",
-  home_service: "company",
-  media_service: "company",
-  building_or_construction_service: "builder",
-  automotive_service: "car-repair",
-  auto_dealer: "car",
-  printing_service: "printing",
-  technical_service: "company",
-  financial_service: "financial",
-  bank_or_credit_union: "bank",
-  travel_service: "travel-agency",
-  design_service: "company",
-  b2b_transportation_and_storage_service: "logistics",
-  b2b_service: "company",
-  b2b_office_and_professional_service: "company",
-  laundry_service: "laundry",
-  manufacturer: "company",
-  supplier_or_distributor: "company",
-  farm: "farm",
-  event_or_party_service: "restaurant",
-  books_music_and_video_store: "books",
-  arts_crafts_and_hobby_store: "art",
-  agricultural_service: "farm",
-};
 
 interface OvertureRow {
   id: string;
@@ -143,7 +73,7 @@ interface GeoJson {
 }
 
 interface Candidate {
-  business: BusinessUpsert;
+  business: DiscoveredCandidate;
   state: string;
   confidence: number;
 }
@@ -163,13 +93,6 @@ function readTarget(): number {
     if (Number.isFinite(value) && value > 0) return Math.round(value);
   }
   return 20000;
-}
-
-function confidenceOf(value: number | null): ConfidenceLevel {
-  if (value === null) return "medium";
-  if (value >= 0.8) return "high";
-  if (value >= 0.5) return "medium";
-  return "low";
 }
 
 function firstPhone(phones: string[] | null): string | null {
@@ -193,7 +116,7 @@ function tradeKeyOf(category: string | null): string {
   return TRADE_BY_CATEGORY[category] ?? normalizeTradeKey(category);
 }
 
-function toBusiness(row: OvertureRow, region: string): BusinessUpsert | null {
+function toCandidate(row: OvertureRow, region: string): DiscoveredCandidate | null {
   const name = row.name?.trim();
   if (!name) return null;
 
@@ -204,10 +127,10 @@ function toBusiness(row: OvertureRow, region: string): BusinessUpsert | null {
   const lon = (row.xmin + row.xmax) / 2;
 
   return {
-    id: `overture/${row.id}`,
     source: "overture",
     sourceRecordId: row.id,
     sourceLicense: "CDLA-Permissive-2.0",
+    sourceUrl: "https://explore.overturemaps.org/",
     name,
     category,
     tradeKey: tradeKeyOf(row.category),
@@ -215,16 +138,13 @@ function toBusiness(row: OvertureRow, region: string): BusinessUpsert | null {
     region,
     country: row.country === "NG" ? "Nigeria" : row.country === "US" ? "United States" : "United Kingdom",
     countryCode: row.country,
-    lat,
-    lon,
+    lat: Number.isFinite(lat) ? lat : null,
+    lon: Number.isFinite(lon) ? lon : null,
     address: row.address?.trim() || null,
     phone,
     website: null,
     email,
     emailSource: email ? "overture" : null,
-    emailIsRole: false,
-    confidence: confidenceOf(row.confidence),
-    sourceUrl: "https://explore.overturemaps.org/",
   };
 }
 
@@ -368,7 +288,7 @@ function candidateOf(row: OvertureRow, states: StateShape[]): Candidate | null {
     ? stateForPoint(lon, lat, states)
     : row.region?.trim() || row.city?.trim() || row.country;
   if (!region) return null;
-  const business = toBusiness(row, region);
+  const business = toCandidate(row, region);
   if (!business) return null;
   return { business, state: `${row.country}:${region}`, confidence: row.confidence ?? 0 };
 }
@@ -382,25 +302,37 @@ function selectBalanced(
   target: number,
 ): Candidate[] {
   const names = [...groups.keys()].sort((left, right) => left.localeCompare(right));
-  const cap = Math.ceil(target / Math.max(names.length, 1));
   const selected: Candidate[] = [];
 
-  for (let round = 0; round < cap; round += 1) {
+  for (let round = 0; selected.length < target; round += 1) {
+    let added = false;
     for (const name of names) {
       const candidate = groups.get(name)?.[round];
       if (!candidate) continue;
       selected.push(candidate);
+      added = true;
       if (selected.length >= target) return selected;
     }
+    if (!added) break;
   }
   return selected;
+}
+
+async function counts(): Promise<{ businesses: number; staged: number; leads: number }> {
+  const [businessRow] = await query<{ n: number }>("SELECT COUNT(*) AS n FROM businesses");
+  const [queueRow] = await query<{ n: number }>("SELECT COUNT(*) AS n FROM email_verification_queue");
+  const [leadRow] = await query<{ n: number }>("SELECT COUNT(*) AS n FROM leads");
+  return {
+    businesses: Number(businessRow?.n ?? 0),
+    staged: Number(queueRow?.n ?? 0),
+    leads: Number(leadRow?.n ?? 0),
+  };
 }
 
 async function main(): Promise<void> {
   const target = readTarget();
   await ensureDb();
-  const beforeBusinesses = await countBusinesses();
-  const beforeEmails = await countWithEmail();
+  const before = await counts();
   const states = await loadStates();
 
   console.log("Querying the locally cached Overture snapshot for Nigeria, the United States and the United Kingdom…");
@@ -475,34 +407,42 @@ async function main(): Promise<void> {
   const selected = selectBalanced(groups, target);
   const selectedCounts = new Map<string, number>();
   for (const candidate of selected) {
-    selectedCounts.set(candidate.state, (selectedCounts.get(candidate.state) ?? 0) + 1);
+    const country = candidate.business.countryCode ?? "unknown";
+    selectedCounts.set(country, (selectedCounts.get(country) ?? 0) + 1);
   }
 
-  console.log(`Assigned ${selected.length.toLocaleString()} businesses across ${selectedCounts.size} regions (${outsideBoundaries.toLocaleString()} excluded).`);
+  console.log(`Selected ${selected.length.toLocaleString()} businesses across ${selectedCounts.size} countries (${outsideBoundaries.toLocaleString()} excluded).`);
   for (const name of [...selectedCounts.keys()].sort((left, right) => left.localeCompare(right))) {
     console.log(`  ${name}: ${selectedCounts.get(name)?.toLocaleString() ?? 0}`);
   }
   console.log("Writing to the database…");
 
   let written = 0;
+  let newBusinesses = 0;
+  let emailsStaged = 0;
   for (let index = 0; index < selected.length; index += 250) {
     const batch = selected.slice(index, index + 250).map((candidate) => candidate.business);
-    written += await upsertBusinesses(batch);
+    const summary = await ingestCandidates(batch);
+    written += summary.businesses;
+    newBusinesses += summary.newBusinesses;
+    emailsStaged += summary.emailsStaged;
     console.log(`  ${written.toLocaleString()} / ${selected.length.toLocaleString()}`);
   }
 
-  const afterBusinesses = await countBusinesses();
-  const afterEmails = await countWithEmail();
+  const after = await counts();
   console.log("");
   console.log(
-    `Businesses: ${beforeBusinesses.toLocaleString()} -> ${afterBusinesses.toLocaleString()} ` +
-      `(+${(afterBusinesses - beforeBusinesses).toLocaleString()})`,
+    `Businesses: ${before.businesses.toLocaleString()} -> ${after.businesses.toLocaleString()} ` +
+      `(+${(after.businesses - before.businesses).toLocaleString()}; ${newBusinesses.toLocaleString()} new in this run)`,
   );
   console.log(
-    `Source emails (not verified): ${beforeEmails.toLocaleString()} -> ${afterEmails.toLocaleString()} ` +
-      `(+${(afterEmails - beforeEmails).toLocaleString()})`,
+    `Staged unverified emails: ${before.staged.toLocaleString()} -> ${after.staged.toLocaleString()} ` +
+      `(+${(after.staged - before.staged).toLocaleString()}; ${emailsStaged.toLocaleString()} staged in this run)`,
   );
-  console.log("Import complete; verification has not been run.");
+  console.log(`Qualified leads: ${before.leads.toLocaleString()} -> ${after.leads.toLocaleString()} (seed never verifies).`);
+  console.log(
+    "Import complete; verification has not been run. Use /admin or `npm run worker` for background processing.",
+  );
 }
 
 main()

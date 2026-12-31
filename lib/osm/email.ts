@@ -1,5 +1,3 @@
-import type { ConfidenceLevel } from "@/lib/types";
-
 /**
  * Email helpers for real published addresses.
  *
@@ -70,45 +68,4 @@ export function isRoleAddress(email: string): boolean {
   if (!local) return true;
   if (ROLE_LOCALS.has(local)) return true;
   return ROLE_PREFIX.test(local);
-}
-
-export function assessConfidence(
-  email: string,
-  extras: { phone: boolean; address: boolean },
-): { level: ConfidenceLevel; reason: string } {
-  if (!isSyntaxValid(email)) {
-    return {
-      level: "low",
-      reason: "The published value is not a well-formed email address.",
-    };
-  }
-
-  const role = isRoleAddress(email);
-  const hasDetail = extras.phone || extras.address;
-
-  if (!role && hasDetail) {
-    return {
-      level: "high",
-      reason:
-        "A named address published on a public map record, with a phone number or address to cross-check it against.",
-    };
-  }
-  if (!role) {
-    return {
-      level: "high",
-      reason: "A named address published on a public map record.",
-    };
-  }
-  if (hasDetail) {
-    return {
-      level: "medium",
-      reason:
-        "A shared role inbox (for example info@) published on a public map record, with other contact details listed.",
-    };
-  }
-  return {
-    level: "low",
-    reason:
-      "A shared role inbox with no other contact details on record — verify it before sending.",
-  };
 }

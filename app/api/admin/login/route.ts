@@ -1,17 +1,19 @@
 import { NextResponse } from "next/server";
 import {
   ADMIN_COOKIE,
-  adminConfigured,
   createSessionToken,
-  passwordMatches,
+  hasAdminPasswordConfigured,
   sessionCookieOptions,
+  verifyAdminPassword,
 } from "@/lib/auth";
 
 export async function POST(request: Request) {
-  if (!adminConfigured()) {
+  if (!(await hasAdminPasswordConfigured())) {
     return NextResponse.json(
-      { error: { message: "Set ADMIN_PASSWORD in .env.local before using the admin." } },
-      { status: 503 },
+      {
+        error: { message: "Admin setup is required first.", setupRequired: true },
+      },
+      { status: 409 },
     );
   }
 
@@ -29,7 +31,7 @@ export async function POST(request: Request) {
     password = "";
   }
 
-  if (!password || !passwordMatches(password)) {
+  if (!password || !(await verifyAdminPassword(password))) {
     return NextResponse.json(
       { error: { message: "That password is not correct." } },
       { status: 401 },

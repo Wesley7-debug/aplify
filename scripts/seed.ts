@@ -3,12 +3,13 @@
  *
  *   npm run seed
  *   npm run seed -- --file=C:\data\nigeria-latest.osm.pbf
- *   npm run seed -- --city=Lagos --limit=5000
+ *   npm run seed -- --city=Lagos --target=5000
  *
- * The default download is the free Geofabrik Nigeria extract. Business tags are
- * filtered with the streaming `osm-pbf-parser`, then written to SQLite/Turso in
- * transactions. Node coordinates are retained only inside the configured city
- * boxes so way centroids can be computed without loading the whole planet.
+ * Records are ingested through the canonical V3 `ingestCandidates` path:
+ * businesses are stored with source/website evidence and any published email
+ * is staged in `email_verification_queue`. This script never verifies emails,
+ * checks websites, generates campaigns, or sends messages — run those through
+ * the worker after importing.
  */
 
 import { createReadStream, createWriteStream } from "node:fs";
@@ -18,15 +19,9 @@ import { Readable, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import parseOsm, { type OsmItem } from "osm-pbf-parser";
-import {
-  closeDb,
-  countBusinesses,
-  countWithEmail,
-  ensureDb,
-  upsertBusinesses,
-  type BusinessUpsert,
-} from "../lib/db";
-import { assessConfidence, firstEmail, isRoleAddress, isSyntaxValid, normalizeEmail } from "../lib/osm/email";
+import { closeDb, ensureDb, query } from "../lib/db";
+import { ingestCandidates, type DiscoveredCandidate } from "../lib/ingest";
+import { firstEmail, isSyntaxValid, normalizeEmail } from "../lib/osm/email";
 import { humanizeCategory, tradeKeyFromTags } from "../lib/osm/tags";
 import { CRAWL_PLACES, type CrawlPlace } from "../lib/crawler/config";
 
@@ -97,6 +92,13 @@ function normalizeWebsite(value: string | undefined): string | null {
   return null;
 }
 
+function countryCodeOf(country: string): string | null {
+  if (country === "Nigeria") return "NG";
+  if (country === "United States") return "US";
+  if (country === "United Kingdom") return "GB";
+  return null;
+}
+
 function addressOf(tags: Record<string, string>): string | null {
   const parts = [
     tags["addr:housenumber"],
@@ -106,14 +108,14 @@ function addressOf(tags: Record<string, string>): string | null {
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
-function toUpsert(
+function toCandidate(
   item: OsmItem,
   tags: Record<string, string>,
   place: CrawlPlace,
   lat: number,
   lon: number,
   flags: { requireContact: boolean; noWebsite: boolean },
-): BusinessUpsert | null {
+): DiscoveredCandidate | null {
   const tradeKey = tradeKeyFromTags(tags);
   if (!tradeKey) return null;
 
@@ -122,37 +124,32 @@ function toUpsert(
 
   const rawEmail = firstEmail(tags.email ?? tags["contact:email"] ?? "");
   const email = rawEmail ? normalizeEmail(rawEmail) : "";
-  const valid = email && isSyntaxValid(email) ? email : null;
+  const validEmail = email && isSyntaxValid(email) ? email : null;
   const phone = (tags.phone ?? tags["contact:phone"] ?? "").trim() || null;
   const website = normalizeWebsite(tags.website ?? tags["contact:website"]);
 
-  // The product only lists real businesses with no website and a usable
-  // contact channel (an email address or a phone number).
   if (flags.noWebsite && website) return null;
-  if (flags.requireContact && !valid && !phone) return null;
-
-  const address = addressOf(tags);
+  if (flags.requireContact && !validEmail && !phone) return null;
 
   return {
-    id: `${item.type}/${item.id}`,
+    source: "osm",
+    sourceRecordId: `${item.type}/${item.id}`,
+    sourceLicense: "ODbL-1.0",
+    sourceUrl: `https://www.openstreetmap.org/${item.type}/${item.id}`,
     name,
     category: humanizeCategory(tags, tradeKey),
     tradeKey,
     city: place.city,
     region: place.region,
     country: place.country,
+    countryCode: countryCodeOf(place.country),
     lat,
     lon,
-    address,
+    address: addressOf(tags),
     phone,
     website,
-    email: valid,
-    emailSource: valid ? "osm" : null,
-    emailIsRole: valid ? isRoleAddress(valid) : false,
-    confidence: valid
-      ? assessConfidence(valid, { phone: Boolean(phone), address: Boolean(address) }).level
-      : undefined,
-    sourceUrl: `https://www.openstreetmap.org/${item.type}/${item.id}`,
+    email: validEmail,
+    emailSource: validEmail ? "osm" : null,
   };
 }
 
@@ -188,6 +185,17 @@ async function download(url: string, destination: string): Promise<void> {
   console.log(`Saved ${destination} (${(received / 1_048_576).toFixed(1)} MB)`);
 }
 
+async function counts(): Promise<{ businesses: number; staged: number; leads: number }> {
+  const [businessRow] = await query<{ n: number }>("SELECT COUNT(*) AS n FROM businesses");
+  const [queueRow] = await query<{ n: number }>("SELECT COUNT(*) AS n FROM email_verification_queue");
+  const [leadRow] = await query<{ n: number }>("SELECT COUNT(*) AS n FROM leads");
+  return {
+    businesses: Number(businessRow?.n ?? 0),
+    staged: Number(queueRow?.n ?? 0),
+    leads: Number(leadRow?.n ?? 0),
+  };
+}
+
 async function main(): Promise<void> {
   const options = parseOptions();
   const places = selectedPlaces(options.city);
@@ -204,24 +212,30 @@ async function main(): Promise<void> {
   console.log(`Target cities: ${places.map((place) => place.name).join(", ")}`);
   await ensureDb();
 
-  const beforeBusinesses = await countBusinesses();
-  const beforeEmails = await countWithEmail();
+  const before = await counts();
 
   const neededNodeIds = new Set<number>();
   const wayQueue: Array<{ item: OsmItem; tags: Record<string, string> }> = [];
   const seen = new Set<string>();
   let scanned = 0;
-  let buffered: BusinessUpsert[] = [];
+  let buffered: DiscoveredCandidate[] = [];
   let written = 0;
+  let newBusinesses = 0;
+  let emailsStaged = 0;
 
   const flush = async (force = false): Promise<void> => {
     if (buffered.length === 0) return;
     if (!force && buffered.length < BATCH_SIZE) return;
     const batch = buffered;
     buffered = [];
-    await upsertBusinesses(batch);
-    written += batch.length;
-    console.log(`  inserted ${written.toLocaleString()} businesses…`);
+    const summary = await ingestCandidates(batch);
+    written += summary.businesses;
+    newBusinesses += summary.newBusinesses;
+    emailsStaged += summary.emailsStaged;
+    console.log(
+      `  ingested ${written.toLocaleString()} record(s) ` +
+        `(${newBusinesses.toLocaleString()} new, ${emailsStaged.toLocaleString()} email(s) staged)…`,
+    );
   };
 
   const parser = parseOsm();
@@ -237,9 +251,7 @@ async function main(): Promise<void> {
       }
 
       const tags = item.tags ?? {};
-      const hasName = Boolean(
-        tags.name ?? tags["name:en"] ?? tags.brand ?? tags.operator,
-      );
+      const hasName = Boolean(tags.name ?? tags["name:en"] ?? tags.brand ?? tags.operator);
       const isBusiness = hasName && Boolean(tradeKeyFromTags(tags));
 
       if (item.type === "node") {
@@ -248,7 +260,7 @@ async function main(): Promise<void> {
         if (!isBusiness || !place) continue;
         if (seen.has(`node/${item.id}`)) continue;
         seen.add(`node/${item.id}`);
-        const row = toUpsert(item, tags, place, item.lat, item.lon, options);
+        const row = toCandidate(item, tags, place, item.lat, item.lon, options);
         if (row) buffered.push(row);
       } else if (item.type === "way") {
         if (!isBusiness || !item.refs || item.refs.length === 0) continue;
@@ -285,10 +297,8 @@ async function main(): Promise<void> {
   input.pipe(parser).pipe(sink);
   await finished(sink);
 
-  // Resolve way centroids. We only kept the ids referenced by business ways,
-  // so a second streaming pass is far cheaper in memory than caching every
-  // node inside the target city boxes.
-  if (wayQueue.length > 0 && neededNodeIds.size > 0) {
+  // Resolve way centroids in a second streaming pass over referenced nodes.
+  if (wayQueue.length > 0 && neededNodeIds.size > 0 && written < options.limit) {
     console.log(
       `Reading the extract again to resolve ${wayQueue.length.toLocaleString()} way ` +
         `geometries (${neededNodeIds.size.toLocaleString()} nodes)…`,
@@ -340,7 +350,7 @@ async function main(): Promise<void> {
       if (seen.has(`way/${item.id}`)) continue;
       seen.add(`way/${item.id}`);
 
-      const row = toUpsert(item, tags, place, lat, lon, options);
+      const row = toCandidate(item, tags, place, lat, lon, options);
       if (row) buffered.push(row);
       if (buffered.length >= BATCH_SIZE) await flush();
     }
@@ -348,21 +358,21 @@ async function main(): Promise<void> {
 
   await flush(true);
 
-  const afterBusinesses = await countBusinesses();
-  const afterEmails = await countWithEmail();
+  const after = await counts();
 
   console.log("");
   console.log(`Parsed ${scanned.toLocaleString()} OSM records.`);
   console.log(
-    `Businesses: ${beforeBusinesses.toLocaleString()} -> ${afterBusinesses.toLocaleString()} ` +
-      `(+${(afterBusinesses - beforeBusinesses).toLocaleString()})`,
+    `Businesses: ${before.businesses.toLocaleString()} -> ${after.businesses.toLocaleString()} ` +
+      `(+${(after.businesses - before.businesses).toLocaleString()})`,
   );
   console.log(
-    `With email: ${beforeEmails.toLocaleString()} -> ${afterEmails.toLocaleString()} ` +
-      `(+${(afterEmails - beforeEmails).toLocaleString()})`,
+    `Staged unverified emails: ${before.staged.toLocaleString()} -> ${after.staged.toLocaleString()} ` +
+      `(+${(after.staged - before.staged).toLocaleString()})`,
   );
+  console.log(`Qualified leads: ${before.leads.toLocaleString()} -> ${after.leads.toLocaleString()} (seed never verifies).`);
   console.log(
-    "Next: run `npm run crawl` (or the admin Refresh button) to find emails on business websites.",
+    "Next: run `npm run worker` (or trigger the daily workflow in /admin) to qualify websites and verify emails.",
   );
 }
 

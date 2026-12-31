@@ -3,23 +3,27 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Client, InStatement } from "@libsql/client/web";
 import { createClient } from "@libsql/client/web";
-import type { ConfidenceLevel } from "@/lib/types";
-import { validateEmail } from "@/lib/email-validate";
-import { normalizePlacePart, normalizeTradeKey } from "@/lib/osm/tags";
 
 /**
- * Aplify data layer.
+ * Aplify V3 data layer.
  *
- * The default store is a local SQLite file (Node's built-in `node:sqlite`).
- * Set `TURSO_DATABASE_URL` (plus `TURSO_AUTH_TOKEN` for a hosted database) to
- * use Turso/libSQL over HTTPS instead. Both backends speak the same SQL, and
- * Turso's HTTP client needs no native build step, so the app runs anywhere.
+ * Default store: local SQLite (Node's built-in `node:sqlite`).
+ * Set TURSO_DATABASE_URL (+ TURSO_AUTH_TOKEN) for hosted libSQL.
+ *
+ * `leads` is the active leads database and contains ONLY businesses + emails
+ * that passed website qualification and both verification stages. The
+ * `businesses` and `email_verification_queue` tables are temporary staging:
+ * they hold discovered candidates and unverified/rejected addresses only and
+ * are purged as soon as work is resolved. Legacy V1 business datasets are
+ * intentionally discarded, never imported.
+ *
+ * Every write that must be atomic is sent through `batch()` which runs in a
+ * single transaction on both backends.
  */
 
 export type DbValue = string | number | null;
-export type StoredEmailSource = "osm" | "overture" | "website";
 
-interface Statement {
+export interface Statement {
   sql: string;
   args: DbValue[];
 }
@@ -33,197 +37,263 @@ interface Adapter {
   close(): Promise<void>;
 }
 
-export interface BusinessUpsert {
-  id: string;
-  source?: string;
-  sourceRecordId?: string;
-  sourceLicense?: string;
-  name: string;
-  category: string | null;
-  tradeKey: string;
-  city: string | null;
-  region: string | null;
-  country: string | null;
-  countryCode?: string | null;
-  lat: number | null;
-  lon: number | null;
-  address: string | null;
-  phone: string | null;
-  website: string | null;
-  email?: string | null;
-  emailSource?: StoredEmailSource | null;
-  emailIsRole?: boolean;
-  confidence?: ConfidenceLevel;
-  emailValidatedAt?: string | null;
-  emailValidation?: string | null;
-  sourceUrl: string;
-  websiteCheckedAt?: string | null;
-}
+const SCHEMA_VERSION = "3";
 
-export interface BusinessDbRow {
-  id: string;
-  name: string;
-  category: string | null;
-  trade_key: string;
-  city: string | null;
-  region: string | null;
-  country: string | null;
-  lat: number | null;
-  lon: number | null;
-  address: string | null;
-  phone: string | null;
-  website: string | null;
-  email: string | null;
-  email_is_role: number;
-  email_source: StoredEmailSource | null;
-  email_validated_at: string | null;
-  email_validation: string | null;
-  confidence: ConfidenceLevel | null;
-  source_url: string;
-  website_checked_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
+const BUSINESSES_TABLE = `CREATE TABLE IF NOT EXISTS businesses (
+  id TEXT PRIMARY KEY,
+  business_key TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'osm',
+  source_record_id TEXT,
+  source_license TEXT,
+  source_url TEXT,
+  name TEXT NOT NULL,
+  category TEXT,
+  trade_key TEXT,
+  city TEXT,
+  region TEXT,
+  country TEXT,
+  country_code TEXT,
+  lat REAL,
+  lon REAL,
+  website TEXT,
+  website_status TEXT NOT NULL DEFAULT 'unverified',
+  website_evidence TEXT,
+  website_checked_at TEXT,
+  discovery_job_id TEXT,
+  discovered_at TEXT NOT NULL,
+  qualified_at TEXT,
+  archived_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`;
 
-export interface CrawlJobRow {
-  id: string;
-  started_at: string;
-  finished_at: string | null;
-  status: "running" | "done" | "failed";
-  added_count: number;
-  scanned_count: number;
-  message: string | null;
-  phase: string | null;
-  cities: string | null;
-  trades: string | null;
-  cancel_requested: number;
-}
+const TABLES: string[] = [
+  BUSINESSES_TABLE,
+  `CREATE UNIQUE INDEX IF NOT EXISTS businesses_business_key_uq ON businesses(business_key)`,
+  `CREATE INDEX IF NOT EXISTS businesses_website_status_ix ON businesses(website_status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS businesses_location_ix ON businesses(country_code, city, trade_key)`,
+  `CREATE INDEX IF NOT EXISTS businesses_discovery_ix ON businesses(discovery_job_id)`,
 
-export interface CrawlJob {
-  id: string;
-  startedAt: string;
-  finishedAt: string | null;
-  status: "running" | "done" | "failed";
-  addedCount: number;
-  scannedCount: number;
-  message: string | null;
-  phase: string | null;
-  cities: string[];
-  trades: string[];
-  cancelRequested: boolean;
-}
+  `CREATE TABLE IF NOT EXISTS email_verification_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    business_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    email_domain TEXT NOT NULL,
+    source TEXT,
+    source_url TEXT,
+    stage1_status TEXT NOT NULL DEFAULT 'pending',
+    stage1_result TEXT,
+    stage1_at TEXT,
+    stage2_status TEXT NOT NULL DEFAULT 'pending',
+    stage2_result TEXT,
+    stage2_at TEXT,
+    final_status TEXT NOT NULL DEFAULT 'pending',
+    rejection_reason TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    stage2_attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    locked_by TEXT,
+    locked_until TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(email, business_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS evq_pending_ix ON email_verification_queue(final_status, next_attempt_at, id)`,
+  `CREATE INDEX IF NOT EXISTS evq_business_ix ON email_verification_queue(business_id)`,
+  `CREATE INDEX IF NOT EXISTS evq_email_ix ON email_verification_queue(email)`,
 
-export interface BreakdownRow {
-  label: string;
-  total: number;
-  withEmail: number;
-}
-
-export interface DbStats {
-  totalBusinesses: number;
-  totalWithEmail: number;
-  added24h: number;
-  checkedWebsites: number;
-  cities: BreakdownRow[];
-  trades: BreakdownRow[];
-  recentJobs: CrawlJob[];
-  lastJob: CrawlJob | null;
-}
-
-const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS businesses (
+  `CREATE TABLE IF NOT EXISTS leads (
     id TEXT PRIMARY KEY,
-    source TEXT NOT NULL DEFAULT 'osm',
-    source_record_id TEXT,
-    source_license TEXT NOT NULL DEFAULT 'ODbL-1.0',
-    discovered_at TEXT NOT NULL DEFAULT '',
-    name TEXT NOT NULL,
+    business_id TEXT NOT NULL,
+    business_key TEXT NOT NULL,
+    email TEXT NOT NULL,
+    email_source TEXT,
+    email_is_role INTEGER NOT NULL DEFAULT 0,
+    email_domain TEXT,
+    verification_method TEXT,
+    confidence TEXT NOT NULL DEFAULT 'high',
+    stage1_summary TEXT,
+    stage2_summary TEXT,
+    business_name TEXT NOT NULL DEFAULT '',
     category TEXT,
-    trade_key TEXT NOT NULL,
+    trade_key TEXT,
     city TEXT,
     region TEXT,
     country TEXT,
-    country_code TEXT,
-    city_norm TEXT,
-    region_norm TEXT,
-    country_norm TEXT,
-    lat REAL,
-    lon REAL,
-    address TEXT,
-    phone TEXT,
+    source TEXT,
+    source_url TEXT,
     website TEXT,
-    email TEXT,
-    email_is_role INTEGER NOT NULL DEFAULT 0,
-    email_source TEXT,
-    email_validated_at TEXT,
-    email_validation TEXT,
-    email_status TEXT NOT NULL DEFAULT 'unknown',
-    email_status_source TEXT,
-    email_confidence REAL,
-    confidence TEXT,
-    source_url TEXT NOT NULL,
-    website_status TEXT NOT NULL DEFAULT 'unverified',
-    website_confidence REAL,
-    website_checked_at TEXT,
+    website_status TEXT NOT NULL DEFAULT 'no_website',
+    website_evidence TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    qualified_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(business_id),
+    UNIQUE(email)
+  )`,
+  `CREATE INDEX IF NOT EXISTS leads_status_ix ON leads(status, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS leads_business_key_ix ON leads(business_key)`,
+
+  `CREATE TABLE IF NOT EXISTS outreach_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    business_key TEXT NOT NULL,
+    business_name TEXT,
+    business_id TEXT,
+    campaign_id TEXT,
+    message_id TEXT,
+    gmail_message_id TEXT,
+    gmail_thread_id TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    subject TEXT,
+    error TEXT,
+    sent_at TEXT,
+    replied_at TEXT,
+    bounced_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(email),
+    UNIQUE(business_key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS outreach_history_business_ix ON outreach_history(business_key)`,
+  `CREATE INDEX IF NOT EXISTS outreach_history_message_ix ON outreach_history(message_id)`,
+
+  `CREATE TABLE IF NOT EXISTS suppressions (
+    email TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    business_key TEXT,
+    source TEXT,
+    note TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS businesses_email_unique
-     ON businesses(lower(email)) WHERE email IS NOT NULL`,
-  `CREATE INDEX IF NOT EXISTS businesses_place_trade
-     ON businesses(country_norm, city_norm, trade_key)`,
-  `CREATE INDEX IF NOT EXISTS businesses_trade ON businesses(trade_key)`,
-  `CREATE INDEX IF NOT EXISTS businesses_has_email ON businesses((email IS NOT NULL))`,
-  `CREATE INDEX IF NOT EXISTS businesses_email_queue
-     ON businesses(website_checked_at) WHERE email IS NULL AND website IS NOT NULL`,
-  `CREATE TABLE IF NOT EXISTS crawl_jobs (
+
+  `CREATE TABLE IF NOT EXISTS email_templates (
     id TEXT PRIMARY KEY,
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    status TEXT NOT NULL DEFAULT 'running',
-    added_count INTEGER NOT NULL DEFAULT 0,
-    scanned_count INTEGER NOT NULL DEFAULT 0,
-    message TEXT,
-    phase TEXT,
-    cities TEXT,
-    trades TEXT,
-    cancel_requested INTEGER NOT NULL DEFAULT 0
+    name TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS crawl_jobs_started ON crawl_jobs(started_at DESC)`,
-  `CREATE TABLE IF NOT EXISTS crawl_cursor (
-    key TEXT PRIMARY KEY,
-    value TEXT
-  )`,
-  `CREATE TABLE IF NOT EXISTS email_verifications (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, business_id TEXT NOT NULL, email TEXT,
-    status TEXT NOT NULL, stage TEXT NOT NULL, evidence TEXT NOT NULL,
-    confidence REAL NOT NULL DEFAULT 0, checked_at TEXT NOT NULL, retryable INTEGER NOT NULL DEFAULT 0
-  )`,
-  `CREATE TABLE IF NOT EXISTS website_verifications (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, business_id TEXT NOT NULL, status TEXT NOT NULL,
-    evidence TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 0, checked_at TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS verification_jobs (
-    id TEXT PRIMARY KEY, status TEXT NOT NULL, cursor TEXT, total INTEGER NOT NULL DEFAULT 0,
-    processed INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
-    concurrency INTEGER NOT NULL DEFAULT 4, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-  )`,
+
   `CREATE TABLE IF NOT EXISTS campaigns (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
-    daily_limit INTEGER NOT NULL DEFAULT 25, country TEXT, city TEXT, industry TEXT,
-    starts_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    template_id TEXT,
+    daily_limit INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   )`,
+
   `CREATE TABLE IF NOT EXISTS outreach_messages (
-    id TEXT PRIMARY KEY, campaign_id TEXT, business_id TEXT NOT NULL, email TEXT NOT NULL,
-    subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
-    provider_id TEXT, scheduled_at TEXT, sent_at TEXT, error TEXT, created_at TEXT NOT NULL
+    id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    lead_id TEXT,
+    business_id TEXT,
+    business_key TEXT NOT NULL,
+    email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    scheduled_at TEXT NOT NULL,
+    next_attempt_at TEXT,
+    sent_at TEXT,
+    gmail_message_id TEXT,
+    gmail_thread_id TEXT,
+    rfc_message_id TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(email),
+    UNIQUE(business_key)
   )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS outreach_business_once ON outreach_messages(business_id)`,
-  `CREATE TABLE IF NOT EXISTS suppression_list (
-    email TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at TEXT NOT NULL
+  `CREATE INDEX IF NOT EXISTS outreach_messages_due_ix ON outreach_messages(status, scheduled_at, next_attempt_at)`,
+  `CREATE INDEX IF NOT EXISTS outreach_messages_campaign_ix ON outreach_messages(campaign_id, status)`,
+
+  `CREATE TABLE IF NOT EXISTS gmail_accounts (
+    id TEXT PRIMARY KEY,
+    email TEXT,
+    app_password_enc TEXT,
+    smtp_host TEXT NOT NULL DEFAULT 'smtp.gmail.com',
+    smtp_port INTEGER NOT NULL DEFAULT 465,
+    smtp_security TEXT NOT NULL DEFAULT 'tls',
+    status TEXT NOT NULL DEFAULT 'disconnected',
+    last_error TEXT,
+    last_checked_at TEXT,
+    last_sync_at TEXT,
+    connected_at TEXT,
+    updated_at TEXT NOT NULL
   )`,
-  `CREATE TABLE IF NOT EXISTS system_settings (
-    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+
+  `CREATE TABLE IF NOT EXISTS verification_rejections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    business_id TEXT,
+    business_name TEXT,
+    stage INTEGER,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS verification_rejections_created_ix ON verification_rejections(created_at, id)`,
+
+  `CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    dedupe_key TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    priority INTEGER NOT NULL DEFAULT 5,
+    payload TEXT,
+    cursor TEXT,
+    progress TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    last_error TEXT,
+    run_after TEXT NOT NULL,
+    lease_until TEXT,
+    locked_by TEXT,
+    parent_id TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS jobs_dedupe_uq ON jobs(dedupe_key) WHERE dedupe_key IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS jobs_due_ix ON jobs(status, run_after, priority, created_at)`,
+
+  `CREATE TABLE IF NOT EXISTS job_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT,
+    level TEXT NOT NULL DEFAULT 'info',
+    message TEXT NOT NULL,
+    data TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS job_events_job_ix ON job_events(job_id, id)`,
+
+  `CREATE TABLE IF NOT EXISTS cron_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day TEXT NOT NULL,
+    triggered_by TEXT,
+    status TEXT NOT NULL,
+    summary TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   )`,
 ];
 
@@ -238,7 +308,9 @@ function localPath(url: string): string {
 }
 
 function createAdapter(): Adapter {
-  const url = (process.env.TURSO_DATABASE_URL ?? process.env.APLIFY_DB_URL ?? "").trim();
+  const url =
+    (process.env.TURSO_DATABASE_URL ?? "").trim() ||
+    (process.env.APLIFY_DB_URL ?? "").trim();
   const authToken = (process.env.TURSO_AUTH_TOKEN ?? "").trim();
   const target = url || "file:data/aplify.db";
   const remote = /^(libsql|https?|wss?):\/\//i.test(target);
@@ -333,33 +405,207 @@ function db(): Adapter {
   return adapter;
 }
 
-async function initSchema(): Promise<void> {
-  await db().batch(SCHEMA.map((sql) => ({ sql, args: [] })));
+async function tableExists(name: string): Promise<boolean> {
+  const rows = await db().query<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+    [name],
+  );
+  return rows.length > 0;
+}
 
-  // Databases created before email validation existed need the new columns.
-  const columns = await db().query<{ name: string }>("PRAGMA table_info(businesses)");
-  const names = new Set(columns.map((column) => column.name));
-  if (!names.has("email_validated_at")) {
-    await db().run("ALTER TABLE businesses ADD COLUMN email_validated_at TEXT");
+async function tableColumns(name: string): Promise<Set<string>> {
+  const rows = await db().query<{ name: string }>(`PRAGMA table_info("${name}")`);
+  return new Set(rows.map((row) => row.name));
+}
+
+/** Normalise a business identity used for duplicate-outreach prevention. */
+export function normalizeBusinessKey(name: string, city: string | null, country: string | null): string {
+  const clean = (value: string) =>
+    value
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim()
+      .replace(/\s+/g, " ");
+  return [clean(name), clean(city ?? ""), clean(country ?? "")].filter(Boolean).join("|");
+}
+
+function cleanStr(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+async function addColumnIfMissing(table: string, column: string, definition: string): Promise<void> {
+  if (!(await tableExists(table))) return;
+  const columns = await tableColumns(table);
+  if (!columns.has(column)) {
+    await db().run(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${definition}`);
   }
-  if (!names.has("email_validation")) {
-    await db().run("ALTER TABLE businesses ADD COLUMN email_validation TEXT");
-  }
-  const additions: Array<[string, string]> = [
-    ["source", "TEXT NOT NULL DEFAULT 'osm'"],
-    ["source_record_id", "TEXT"],
-    ["country_code", "TEXT"],
-    ["source_license", "TEXT NOT NULL DEFAULT 'ODbL-1.0'"],
-    ["discovered_at", "TEXT NOT NULL DEFAULT ''"],
-    ["email_status", "TEXT NOT NULL DEFAULT 'unknown'"],
-    ["email_status_source", "TEXT"],
-    ["email_confidence", "REAL"],
-    ["website_status", "TEXT NOT NULL DEFAULT 'unverified'"],
-    ["website_confidence", "REAL"],
+}
+
+async function createSchema(): Promise<void> {
+  // Settings must exist before the migration can record any progress.
+  await db().batch([
+    {
+      sql: `CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+      )`,
+      args: [],
+    },
+  ]);
+
+  // Drop obsolete legacy tables. We deliberately do NOT import old V1/V2
+  // business datasets: unverified legacy records must never become leads.
+  const obsolete = [
+    "crawl_jobs",
+    "crawl_cursor",
+    "email_verifications",
+    "website_verifications",
+    "verification_jobs",
+    "seen_businesses",
+    "daily_contacts",
+    "search_events",
+    "users",
+    "sessions",
+    "system_settings",
+    "suppression_list",
+    "oauth_states",
+    "businesses_v1",
+    "app_settings",
+    "campaign_templates",
+    "dns_cache",
+    "industry_rotation",
+    "outreach_events",
+    "service_offers",
   ];
-  for (const [name, type] of additions) {
-    if (!names.has(name)) await db().run(`ALTER TABLE businesses ADD COLUMN ${name} ${type}`);
+  for (const table of obsolete) {
+    if (await tableExists(table)) await db().run(`DROP TABLE IF EXISTS "${table}"`);
   }
+
+  if (await tableExists("businesses")) {
+    const cols = await tableColumns("businesses");
+    if (!cols.has("business_key")) await db().run("DROP TABLE IF EXISTS businesses");
+  }
+  if (await tableExists("email_verification_queue")) {
+    const cols = await tableColumns("email_verification_queue");
+    if (!cols.has("stage1_status") || !cols.has("stage2_attempts")) {
+      await db().run("DROP TABLE IF EXISTS email_verification_queue");
+    }
+  }
+  if (await tableExists("gmail_accounts")) {
+    const cols = await tableColumns("gmail_accounts");
+    if (!cols.has("app_password_enc")) await db().run("DROP TABLE IF EXISTS gmail_accounts");
+  }
+  if (await tableExists("campaigns")) {
+    const cols = await tableColumns("campaigns");
+    if (!cols.has("template_id")) await db().run("DROP TABLE IF EXISTS campaigns");
+  }
+  if (await tableExists("outreach_messages")) {
+    const cols = await tableColumns("outreach_messages");
+    if (!cols.has("business_key") || !cols.has("next_attempt_at")) {
+      await db().run("DROP TABLE IF EXISTS outreach_messages");
+    }
+  }
+  if (await tableExists("jobs")) {
+    const cols = await tableColumns("jobs");
+    if (!cols.has("run_after") || !cols.has("dedupe_key") || !cols.has("lease_until")) {
+      await db().run("DROP TABLE IF EXISTS jobs");
+    }
+  }
+
+  // Upgrade compatible V2 tables in place with additive columns.
+  await addColumnIfMissing("leads", "business_name", "TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("leads", "category", "TEXT");
+  await addColumnIfMissing("leads", "trade_key", "TEXT");
+  await addColumnIfMissing("leads", "city", "TEXT");
+  await addColumnIfMissing("leads", "region", "TEXT");
+  await addColumnIfMissing("leads", "country", "TEXT");
+  await addColumnIfMissing("leads", "source", "TEXT");
+  await addColumnIfMissing("leads", "source_url", "TEXT");
+  await addColumnIfMissing("leads", "website", "TEXT");
+  await addColumnIfMissing("leads", "website_status", "TEXT NOT NULL DEFAULT 'no_website'");
+  await addColumnIfMissing("leads", "website_evidence", "TEXT");
+  await addColumnIfMissing("outreach_history", "business_name", "TEXT");
+
+  await db().batch(TABLES.map((sql) => ({ sql, args: [] })));
+
+  const now = nowIso();
+  const defaults: Array<[string, string]> = [
+    ["schema_version", SCHEMA_VERSION],
+    ["automation_paused", "false"],
+    ["daily_send_limit", "15"],
+    ["max_daily_send_limit", "50"],
+    ["send_ramp_enabled", "false"],
+    ["ramp_current_limit", "15"],
+    ["ramp_last_increase_date", ""],
+    ["send_delay_ms", "2000"],
+    ["verification_concurrency", "4"],
+    ["discovery_max_records", "120"],
+    ["discovery_query_budget", "4"],
+    ["campaign_daily_queue_target", "60"],
+    ["verification_min_score", "0"],
+    ["bounce_pause_threshold", "0.05"],
+    ["bounce_min_sample", "20"],
+    ["verification_smtp_enabled", "true"],
+    ["verification_smtp_timeout_ms", "8000"],
+    ["verification_max_attempts", "3"],
+    ["verification_qualified_total", "0"],
+    ["verification_rejected_total", "0"],
+    ["discovery_rotation", JSON.stringify({ tradeIndex: 0, placeIndex: 0, tileIndex: 0 })],
+    ["overture_offset", "0"],
+    ["retention_days", "20"],
+    ["sender_name", ""],
+    ["last_cron_at", ""],
+    ["last_cron_day", ""],
+    ["last_workflow_day", ""],
+  ];
+  const settingStatements: Statement[] = defaults.map(([key, value]) => ({
+    sql: "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?,?,?)",
+    args: [key, value, now],
+  }));
+  // Default configurable template and active campaign.
+  settingStatements.push({
+    sql: `INSERT OR IGNORE INTO email_templates (id, name, subject, body, active, created_at, updated_at)
+          VALUES (?,?,?,?,1,?,?)`,
+    args: [
+      "default",
+      "Website gap outreach",
+      "Quick question about {{business_name}}'s website",
+      [
+        "Hi {{business_name}} team,",
+        "",
+        "I came across {{business_name}} in {{city}} while looking at {{category}} businesses in the area and noticed there isn't an official website listed for you.",
+        "",
+        "I help local businesses get a simple, fast website that makes it easy for customers to find your hours, location, and contact details. Would it be okay if I sent over a couple of examples?",
+        "",
+        "If you'd rather not hear from me, reply \"unsubscribe\" or use this link: {{unsubscribe_url}}",
+        "",
+        "Thanks,",
+        "{{sender_name}}",
+      ].join("\n"),
+      now,
+      now,
+    ],
+  });
+  settingStatements.push({
+    sql: `INSERT OR IGNORE INTO campaigns (id, name, description, status, template_id, daily_limit, created_at, updated_at)
+          VALUES (?,?,?, 'active', 'default', NULL, ?, ?)`,
+    args: ["default", "Website outreach", "Automated daily outreach to qualified no-website businesses", now, now],
+  });
+  await db().batch(settingStatements);
+
+  // Always record the current schema version after a successful migration.
+  await db().run(
+    `INSERT INTO settings (key, value, updated_at) VALUES ('schema_version', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [SCHEMA_VERSION, now],
+  );
+}
+
+async function initSchema(): Promise<void> {
+  await createSchema();
 }
 
 /** Idempotent — safe to call on every request; the work happens once. */
@@ -387,6 +633,14 @@ export async function run(sql: string, args: DbValue[] = []): Promise<number> {
   return db().run(sql, args);
 }
 
+export async function batch(statements: Statement[]): Promise<void> {
+  await ensureDb();
+  if (statements.length === 0) return;
+  for (let index = 0; index < statements.length; index += 400) {
+    await db().batch(statements.slice(index, index + 400));
+  }
+}
+
 export async function closeDb(): Promise<void> {
   if (!adapter) return;
   await adapter.close();
@@ -394,863 +648,54 @@ export async function closeDb(): Promise<void> {
   schemaReady = null;
 }
 
-function toBusinessStatements(row: BusinessUpsert): Statement[] {
-  const now = nowIso();
-  const cityNorm = row.city ? normalizePlacePart(row.city) : null;
-  const regionNorm = row.region ? normalizePlacePart(row.region) : null;
-  const countryNorm = row.country ? normalizePlacePart(row.country) : null;
-  const statements: Statement[] = [
-    {
-      sql: `INSERT INTO businesses (
-        id, source, source_record_id, source_license, discovered_at,
-        name, category, trade_key, city, region, country, country_code,
-        city_norm, region_norm, country_norm, lat, lon, address, phone, website,
-        email, email_is_role, email_source, confidence, source_url,
-        website_checked_at, created_at, updated_at
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0,NULL,NULL,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET
-        source = excluded.source,
-        source_record_id = excluded.source_record_id,
-        source_license = excluded.source_license,
-        discovered_at = excluded.discovered_at,
-        name = excluded.name,
-        category = excluded.category,
-        trade_key = excluded.trade_key,
-        city = excluded.city,
-        region = excluded.region,
-        country = excluded.country,
-        country_code = excluded.country_code,
-        city_norm = excluded.city_norm,
-        region_norm = excluded.region_norm,
-        country_norm = excluded.country_norm,
-        lat = excluded.lat,
-        lon = excluded.lon,
-        address = COALESCE(excluded.address, businesses.address),
-        phone = COALESCE(excluded.phone, businesses.phone),
-        website = COALESCE(excluded.website, businesses.website),
-        source_url = excluded.source_url,
-        website_checked_at = COALESCE(excluded.website_checked_at, businesses.website_checked_at),
-        updated_at = excluded.updated_at`,
-      args: [
-        row.id,
-        row.source ?? "osm",
-        row.sourceRecordId ?? row.id,
-        row.sourceLicense ?? (row.source === "overture" ? "CDLA-Permissive-2.0" : "ODbL-1.0"),
-        now,
-        row.name,
-        row.category,
-        row.tradeKey,
-        row.city,
-        row.region,
-        row.country,
-        row.countryCode ?? null,
-        cityNorm,
-        regionNorm,
-        countryNorm,
-        row.lat,
-        row.lon,
-        row.address,
-        row.phone,
-        row.website,
-        row.sourceUrl,
-        row.websiteCheckedAt ?? null,
-        now,
-        now,
-      ],
-    },
-  ];
-
-  if (row.email) {
-    statements.push(emailAssignment(row.id, row.email, {
-      source: row.emailSource ?? "osm",
-      isRole: row.emailIsRole ?? false,
-      confidence: row.confidence ?? "low",
-      validatedAt: row.emailValidatedAt ?? now,
-      validation: row.emailValidation ?? "syntax",
-    }));
-  }
-
-  return statements;
-}
-
-function emailAssignment(
-  id: string,
-  email: string,
-  meta: {
-    source: StoredEmailSource;
-    isRole: boolean;
-    confidence: ConfidenceLevel;
-    validatedAt: string;
-    validation: string;
-  },
-): Statement {
-  const normalized = email.trim().toLowerCase();
-  return {
-    sql: `UPDATE businesses
-      SET email = ?, email_is_role = ?, email_source = ?, confidence = ?,
-          email_validated_at = ?, email_validation = ?, updated_at = ?
-      WHERE id = ?
-        AND (email IS NULL OR lower(email) = ?)
-        AND NOT EXISTS (
-          SELECT 1 FROM businesses WHERE lower(email) = ? AND id <> ?
-        )`,
-    args: [
-      normalized,
-      meta.isRole ? 1 : 0,
-      meta.source,
-      meta.confidence,
-      meta.validatedAt,
-      meta.validation,
-      nowIso(),
-      id,
-      normalized,
-      normalized,
-      id,
-    ],
-  };
-}
-
-/**
- * Upsert source records only. Network verification belongs to an explicit
- * admin job and must never run as part of ingestion.
- */
-export async function upsertBusinesses(rows: BusinessUpsert[]): Promise<number> {
-  if (rows.length === 0) return 0;
-  await ensureDb();
-
-  const statements = rows.flatMap((row) => toBusinessStatements({
-    ...row,
-    emailValidatedAt: null,
-    emailValidation: "pending",
-  }));
-  for (let index = 0; index < statements.length; index += 500) {
-    await db().batch(statements.slice(index, index + 500));
-  }
-  return rows.length;
-}
-
-/** Attach a validated email when no other business already owns that inbox. */
-export async function assignEmail(
-  id: string,
-  email: string,
-  meta: { source: StoredEmailSource; isRole: boolean; confidence: ConfidenceLevel },
-): Promise<boolean> {
-  await ensureDb();
-  const statement = emailAssignment(id, email, {
-    ...meta,
-    validatedAt: nowIso(),
-    validation: "pending",
-  });
-  const changes = await db().run(statement.sql, statement.args);
-  return changes > 0;
-}
-
-export async function markWebsiteChecked(
-  id: string,
-  email: string | null,
-  meta?: { source: StoredEmailSource; isRole: boolean; confidence: ConfidenceLevel },
-): Promise<boolean> {
-  await ensureDb();
-  let assigned = false;
-  if (email && meta) assigned = await assignEmail(id, email, meta);
-  await db().run("UPDATE businesses SET website_checked_at = ?, updated_at = ? WHERE id = ?", [
-    nowIso(),
-    nowIso(),
-    id,
-  ]);
-  return assigned;
-}
-
-export interface SearchDbOptions {
-  tradeKeys: string[];
-  location: string;
-  exactTradeKey: string;
-  limit: number;
-  offset: number;
-  /** Client-side ids used only to float fresh records to the top. */
-  seenIds: string[];
-  /** Permanent per-user seen list; excluded inside SQL without a parameter cap. */
-  excludeUserKey?: string;
-}
-
-export async function searchBusinesses(options: SearchDbOptions): Promise<{
-  rows: BusinessDbRow[];
-  total: number;
-  excluded: number;
-}> {
-  await ensureDb();
-
-  const tradeKeys = [...new Set(options.tradeKeys.length > 0 ? options.tradeKeys : [options.exactTradeKey])];
-  const parts = options.location
-    .split(",")
-    .map((part) => normalizePlacePart(part))
-    .filter(Boolean);
-
-  const where: string[] = [
-    `((email IS NOT NULL AND TRIM(email) <> '' AND email_validated_at IS NOT NULL)
-      OR (phone IS NOT NULL AND TRIM(phone) <> ''))`,
-    // The product only shows businesses that do not publish a website.
-    "(website IS NULL OR TRIM(website) = '')",
-    `trade_key IN (${tradeKeys.map(() => "?").join(",")})`,
-  ];
-  const args: DbValue[] = [...tradeKeys];
-
-  for (const part of parts) {
-    where.push("(city_norm LIKE ? OR region_norm LIKE ? OR country_norm LIKE ?)");
-    const like = `%${part}%`;
-    args.push(like, like, like);
-  }
-
-  if (options.excludeUserKey) {
-    // Check the permanent seen list inside SQLite/Turso instead of shipping a
-    // capped list of ids and emails with every request.
-    where.push(
-      `NOT EXISTS (
-        SELECT 1 FROM seen_businesses s
-        WHERE s.user_key = ?
-          AND (
-            s.business_id = businesses.id
-            OR (s.email IS NOT NULL AND LOWER(s.email) = LOWER(businesses.email))
-          )
-      )`,
-    );
-    args.push(options.excludeUserKey);
-  }
-
-  const whereSql = where.join(" AND ");
-  const countRows = await db().query<{ total: number }>(
-    `SELECT COUNT(*) AS total FROM businesses WHERE ${whereSql}`,
-    args,
-  );
-  const total = Number(countRows[0]?.total ?? 0);
-
-  const seen = [...new Set(options.seenIds.map((id) => id.trim()).filter(Boolean))].slice(0, 300);
-  const seenSql =
-    seen.length > 0
-      ? `CASE WHEN id IN (${seen.map(() => "?").join(",")}) THEN 1 ELSE 0 END`
-      : "CASE WHEN 1 = 1 THEN 0 ELSE 0 END";
-  const orderArgs: DbValue[] = [...seen];
-  orderArgs.push(options.exactTradeKey, options.limit, options.offset);
-
-  const rows = await db().query<BusinessDbRow>(
-    `SELECT id, name, category, trade_key, city, region, country, lat, lon,
-            address, phone, website, email, email_is_role, email_source,
-            email_validated_at, email_validation, confidence, source_url,
-            website_checked_at, created_at, updated_at
-     FROM businesses
-     WHERE ${whereSql}
-     ORDER BY
-       ${seenSql} ASC,
-       CASE WHEN trade_key = ? THEN 0 ELSE 1 END ASC,
-       CASE WHEN email IS NOT NULL AND email_validated_at IS NOT NULL THEN 0 ELSE 1 END ASC,
-       CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
-       name COLLATE NOCASE ASC
-     LIMIT ? OFFSET ?`,
-    [...args, ...orderArgs],
-  );
-
-  return { rows, total, excluded: 0 };
-}
-
-export async function countWithEmail(): Promise<number> {
-  await ensureDb();
-  const rows = await db().query<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM businesses WHERE email IS NOT NULL AND TRIM(email) <> ''",
-  );
-  return Number(rows[0]?.n ?? 0);
-}
-
-export async function countBusinesses(): Promise<number> {
-  await ensureDb();
-  const rows = await db().query<{ n: number }>("SELECT COUNT(*) AS n FROM businesses");
-  return Number(rows[0]?.n ?? 0);
-}
-
-// ── Search suggestions ─────────────────────────────────────────────────────
-// These queries only count rows the public search can actually return:
-// a validated email or phone number, and no published website.
-
-const SUGGESTION_WHERE = `((email IS NOT NULL
-    AND TRIM(email) <> ''
-    AND email_validated_at IS NOT NULL)
-  OR (phone IS NOT NULL AND TRIM(phone) <> ''))
-  AND (website IS NULL OR TRIM(website) = '')`;
-
-export interface TradeCount {
-  tradeKey: string;
-  total: number;
-}
-
-export async function tradeCounts(limit = 300): Promise<TradeCount[]> {
-  await ensureDb();
-  const rows = await db().query<{ trade_key: string; total: number }>(
-    `SELECT trade_key, COUNT(*) AS total
-     FROM businesses
-     WHERE ${SUGGESTION_WHERE}
-     GROUP BY trade_key
-     ORDER BY total DESC
-     LIMIT ?`,
-    [Math.max(1, Math.min(limit, 500))],
-  );
-  return rows.map((row) => ({ tradeKey: row.trade_key, total: Number(row.total ?? 0) }));
-}
-
-export interface CityCount {
-  city: string;
-  region: string | null;
-  country: string | null;
-  total: number;
-}
-
-export async function cityCounts(limit = 300): Promise<CityCount[]> {
-  await ensureDb();
-  const rows = await db().query<{
-    city: string;
-    region: string | null;
-    country: string | null;
-    total: number;
-  }>(
-    `SELECT city, MAX(region) AS region, MAX(country) AS country, COUNT(*) AS total
-     FROM businesses
-     WHERE ${SUGGESTION_WHERE}
-       AND city IS NOT NULL
-       AND TRIM(city) <> ''
-     GROUP BY city
-     ORDER BY total DESC
-     LIMIT ?`,
-    [Math.max(1, Math.min(limit, 500))],
-  );
-  return rows.map((row) => ({
-    city: row.city,
-    region: row.region,
-    country: row.country,
-    total: Number(row.total ?? 0),
-  }));
-}
-
-export interface CombinationCount {
-  tradeKey: string;
-  city: string;
-  country: string | null;
-  total: number;
-}
-
-export async function topCombinations(limit = 8): Promise<CombinationCount[]> {
-  await ensureDb();
-  const rows = await db().query<{
-    trade_key: string;
-    city: string;
-    country: string | null;
-    total: number;
-  }>(
-    `SELECT trade_key, city, MAX(country) AS country, COUNT(*) AS total
-     FROM businesses
-     WHERE ${SUGGESTION_WHERE}
-       AND city IS NOT NULL
-       AND TRIM(city) <> ''
-     GROUP BY trade_key, city
-     ORDER BY total DESC
-     LIMIT ?`,
-    [Math.max(1, Math.min(limit, 50))],
-  );
-  return rows.map((row) => ({
-    tradeKey: row.trade_key,
-    city: row.city,
-    country: row.country,
-    total: Number(row.total ?? 0),
-  }));
-}
-
-export async function getStats(): Promise<DbStats> {
-  await ensureDb();
-  const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-
-  const [totals, added, checked, cities, trades, jobs] = await Promise.all([
-    db().query<{ total: number; with_email: number }>(
-      `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN email IS NOT NULL AND email_validated_at IS NOT NULL THEN 1 ELSE 0 END) AS with_email
-       FROM businesses`,
-    ),
-    db().query<{ n: number }>(
-      "SELECT COUNT(*) AS n FROM businesses WHERE email IS NOT NULL AND email_validated_at IS NOT NULL AND created_at >= ?",
-      [since],
-    ),
-    db().query<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM businesses
-       WHERE website_checked_at IS NOT NULL`,
-    ),
-    db().query<{ label: string | null; total: number; with_email: number }>(
-      `SELECT COALESCE(NULLIF(city, ''), 'Unknown') AS label,
-              COUNT(*) AS total,
-              SUM(CASE WHEN email IS NOT NULL AND email_validated_at IS NOT NULL THEN 1 ELSE 0 END) AS with_email
-       FROM businesses
-       GROUP BY COALESCE(NULLIF(city, ''), 'Unknown')
-       ORDER BY total DESC
-       LIMIT 12`,
-    ),
-    db().query<{ label: string | null; total: number; with_email: number }>(
-      `SELECT COALESCE(NULLIF(trade_key, ''), 'business') AS label,
-              COUNT(*) AS total,
-              SUM(CASE WHEN email IS NOT NULL AND email_validated_at IS NOT NULL THEN 1 ELSE 0 END) AS with_email
-       FROM businesses
-       GROUP BY COALESCE(NULLIF(trade_key, ''), 'business')
-       ORDER BY total DESC
-       LIMIT 12`,
-    ),
-    db().query<CrawlJobRow>("SELECT * FROM crawl_jobs ORDER BY started_at DESC LIMIT 10"),
-  ]);
-
-  const recentJobs = jobs.map(mapCrawlJob);
-
-  return {
-    totalBusinesses: Number(totals[0]?.total ?? 0),
-    totalWithEmail: Number(totals[0]?.with_email ?? 0),
-    added24h: Number(added[0]?.n ?? 0),
-    checkedWebsites: Number(checked[0]?.n ?? 0),
-    cities: cities.map((row) => ({
-      label: row.label ?? "Unknown",
-      total: Number(row.total ?? 0),
-      withEmail: Number(row.with_email ?? 0),
-    })),
-    trades: trades.map((row) => ({
-      label: row.label ?? "business",
-      total: Number(row.total ?? 0),
-      withEmail: Number(row.with_email ?? 0),
-    })),
-    recentJobs,
-    lastJob: recentJobs[0] ?? null,
-  };
-}
-
-function mapCrawlJob(row: CrawlJobRow): CrawlJob {
-  return {
-    id: row.id,
-    startedAt: row.started_at,
-    finishedAt: row.finished_at,
-    status: row.status,
-    addedCount: Number(row.added_count ?? 0),
-    scannedCount: Number(row.scanned_count ?? 0),
-    message: row.message,
-    phase: row.phase,
-    cities: parseList(row.cities),
-    trades: parseList(row.trades),
-    cancelRequested: Boolean(row.cancel_requested),
-  };
-}
-
-function parseList(value: string | null): string[] {
-  if (!value) return [];
-  return value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
-export async function createCrawlJob(options: {
-  id: string;
-  cities: string[];
-  trades: string[];
-}): Promise<CrawlJob> {
-  await ensureDb();
-  const startedAt = nowIso();
-  await db().run(
-    `INSERT INTO crawl_jobs (id, started_at, status, added_count, scanned_count, phase, cities, trades)
-     VALUES (?, ?, 'running', 0, 0, 'starting', ?, ?)`,
-    [options.id, startedAt, options.cities.join(","), options.trades.join(",")],
-  );
-  return {
-    id: options.id,
-    startedAt,
-    finishedAt: null,
-    status: "running",
-    addedCount: 0,
-    scannedCount: 0,
-    message: null,
-    phase: "starting",
-    cities: options.cities,
-    trades: options.trades,
-    cancelRequested: false,
-  };
-}
-
-export async function getRunningJob(): Promise<CrawlJob | null> {
-  await ensureDb();
-  // A crashed process leaves a "running" row behind. Anything older than
-  // 30 minutes is stale and must not block future refreshes.
-  const cutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
-  await db().run(
-    `UPDATE crawl_jobs
-     SET status = 'failed', finished_at = ?, message = 'Interrupted before finishing.'
-     WHERE status = 'running' AND started_at < ?`,
-    [nowIso(), cutoff],
-  );
-  const rows = await db().query<CrawlJobRow>(
-    "SELECT * FROM crawl_jobs WHERE status = 'running' ORDER BY started_at DESC LIMIT 1",
-  );
-  return rows[0] ? mapCrawlJob(rows[0]) : null;
-}
-
-export async function getCrawlJob(id: string): Promise<CrawlJob | null> {
-  await ensureDb();
-  const rows = await db().query<CrawlJobRow>("SELECT * FROM crawl_jobs WHERE id = ? LIMIT 1", [id]);
-  return rows[0] ? mapCrawlJob(rows[0]) : null;
-}
-
-export async function updateCrawlJob(
-  id: string,
-  patch: {
-    phase?: string;
-    scannedCount?: number;
-    addedCount?: number;
-    message?: string | null;
-  },
-): Promise<void> {
-  const allowed: Array<[keyof typeof patch, string]> = [
-    ["phase", "phase"],
-    ["scannedCount", "scanned_count"],
-    ["addedCount", "added_count"],
-    ["message", "message"],
-  ];
-  const sets: string[] = [];
-  const args: DbValue[] = [];
-  for (const [key, column] of allowed) {
-    if (patch[key] === undefined) continue;
-    sets.push(`${column} = ?`);
-    args.push(patch[key] as DbValue);
-  }
-  if (sets.length === 0) return;
-  args.push(id);
-  await db().run(`UPDATE crawl_jobs SET ${sets.join(", ")} WHERE id = ?`, args);
-}
-
-export async function finishCrawlJob(
-  id: string,
-  options: {
-    status: "done" | "failed";
-    scannedCount: number;
-    addedCount: number;
-    message: string | null;
-  },
-): Promise<void> {
-  await db().run(
-    `UPDATE crawl_jobs
-     SET status = ?, finished_at = ?, scanned_count = ?, added_count = ?, message = ?, phase = 'finished'
-     WHERE id = ?`,
-    [options.status, nowIso(), options.scannedCount, options.addedCount, options.message, id],
-  );
-}
-
-export async function requestCrawlStop(id: string): Promise<boolean> {
-  const changes = await db().run(
-    "UPDATE crawl_jobs SET cancel_requested = 1 WHERE id = ? AND status = 'running'",
-    [id],
-  );
-  return changes > 0;
-}
-
-export async function isCrawlStopRequested(id: string): Promise<boolean> {
-  const rows = await db().query<{ cancel_requested: number }>(
-    "SELECT cancel_requested FROM crawl_jobs WHERE id = ? LIMIT 1",
-    [id],
-  );
-  return Boolean(rows[0]?.cancel_requested);
-}
-
-export interface CursorValue {
-  tile: number;
-  cycle: number;
-  lastRunAt: string;
-}
-
-export async function getCursors(prefix = "pair:"): Promise<Map<string, CursorValue>> {
-  await ensureDb();
-  const rows = await db().query<{ key: string; value: string | null }>(
-    "SELECT key, value FROM crawl_cursor WHERE key LIKE ?",
-    [`${prefix}%`],
-  );
-  const output = new Map<string, CursorValue>();
-  for (const row of rows) {
-    try {
-      const parsed = JSON.parse(row.value ?? "{}") as Partial<CursorValue>;
-      output.set(row.key, {
-        tile: Number(parsed.tile ?? 0) || 0,
-        cycle: Number(parsed.cycle ?? 0) || 0,
-        lastRunAt: typeof parsed.lastRunAt === "string" ? parsed.lastRunAt : "",
-      });
-    } catch {
-      output.set(row.key, { tile: 0, cycle: 0, lastRunAt: "" });
-    }
-  }
-  return output;
-}
-
-export async function setCursor(key: string, value: CursorValue): Promise<void> {
-  await db().run(
-    `INSERT INTO crawl_cursor (key, value) VALUES (?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    [key, JSON.stringify(value)],
-  );
-}
-
-export interface WebsiteQueueRow {
-  id: string;
-  name: string;
-  website: string;
-  phone: string | null;
-  address: string | null;
-}
-
-export async function nextWebsiteQueue(
-  limit: number,
-  staleBefore: string,
-): Promise<WebsiteQueueRow[]> {
-  await ensureDb();
-  return db().query<WebsiteQueueRow>(
-    `SELECT id, name, website, phone, address
-     FROM businesses
-     WHERE email IS NULL
-       AND website IS NOT NULL
-       AND TRIM(website) <> ''
-       AND (website_checked_at IS NULL OR website_checked_at < ?)
-     ORDER BY website_checked_at IS NOT NULL ASC, updated_at ASC
-     LIMIT ?`,
-    [staleBefore, limit],
-  );
-}
-
-/** Re-normalise stored trade keys in one pass (used after dictionary edits). */
-export async function normalizeStoredTradeKeys(): Promise<void> {
-  await ensureDb();
-  const rows = await db().query<{ id: string; trade_key: string }>(
-    "SELECT id, trade_key FROM businesses",
-  );
-  const statements: Statement[] = [];
-  for (const row of rows) {
-    const next = normalizeTradeKey(row.trade_key);
-    if (next === row.trade_key) continue;
-    statements.push({ sql: "UPDATE businesses SET trade_key = ? WHERE id = ?", args: [next, row.id] });
-  }
-  for (let index = 0; index < statements.length; index += 500) {
-    await db().batch(statements.slice(index, index + 500));
+export function parseJson<T>(value: string | null | undefined, fallback: T): T {
+  if (!value) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
   }
 }
 
-// ── Per-user state ──────────────────────────────────────────────────────────
-// Users are keyed by their signed-in email. Only this key is stored; no email
-// message content or search history is recorded.
+export { nowIso, cleanStr };
 
-export interface SeenLead {
-  id: string;
-  email?: string | null;
+// ── Settings ────────────────────────────────────────────────────────────────
+
+export async function getSetting(key: string, fallback = ""): Promise<string> {
+  const rows = await query<{ value: string }>("SELECT value FROM settings WHERE key = ?", [key]);
+  return rows[0]?.value ?? fallback;
 }
 
-export async function markSeen(userKey: string, leads: SeenLead[]): Promise<number> {
-  if (!userKey || leads.length === 0) return 0;
-  await ensureDb();
-  const seenAt = nowIso();
-  const unique = new Map<string, SeenLead>();
-  for (const lead of leads) {
-    if (lead.id) unique.set(lead.id, lead);
-  }
-  const statements = [...unique.values()].map((lead) => ({
-    sql: `INSERT INTO seen_businesses (user_key, business_id, email, seen_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(user_key, business_id) DO UPDATE SET
-            email = COALESCE(excluded.email, seen_businesses.email),
-            seen_at = excluded.seen_at`,
-    args: [userKey, lead.id, lead.email ?? null, seenAt] as DbValue[],
-  }));
-  for (let index = 0; index < statements.length; index += 500) {
-    await db().batch(statements.slice(index, index + 500));
-  }
-  return unique.size;
+export async function getNumberSetting(key: string, fallback: number): Promise<number> {
+  const value = Number(await getSetting(key, String(fallback)));
+  return Number.isFinite(value) ? value : fallback;
 }
 
-export async function clearSeen(userKey: string): Promise<number> {
-  await ensureDb();
-  return db().run("DELETE FROM seen_businesses WHERE user_key = ?", [userKey]);
+export async function getBoolSetting(key: string, fallback = false): Promise<boolean> {
+  const value = await getSetting(key, fallback ? "true" : "false");
+  return value === "true" || value === "1";
 }
 
-export async function countSeen(userKey: string): Promise<number> {
-  await ensureDb();
-  const rows = await db().query<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM seen_businesses WHERE user_key = ?",
-    [userKey],
-  );
-  return Number(rows[0]?.n ?? 0);
-}
-
-export async function countRecentSearches(userKey: string, seconds = 60): Promise<number> {
-  await ensureDb();
-  const since = new Date(Date.now() - seconds * 1_000).toISOString();
-  const rows = await db().query<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM search_events WHERE user_key = ? AND created_at >= ?",
-    [userKey, since],
-  );
-  return Number(rows[0]?.n ?? 0);
-}
-
-/** UTC day key, e.g. 2026-10-22. Used for history grouping. */
-export function dailyKey(date = new Date()): string {
-  return date.toISOString().slice(0, 10);
-}
-
-/**
- * The free allowance is a rolling 20-hour window, not a calendar day. Ten
- * contacts unlocked together therefore re-unlock 20 hours after they were
- * fetched, regardless of the server's timezone.
- */
-export const QUOTA_WINDOW_HOURS = 20;
-
-/** Unique businesses shown to this key inside the rolling quota window. */
-export async function countWindowContacts(
-  userKey: string,
-  hours = QUOTA_WINDOW_HOURS,
-): Promise<number> {
-  await ensureDb();
-  const since = new Date(Date.now() - Math.max(1, hours) * 60 * 60 * 1_000).toISOString();
-  const rows = await db().query<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM daily_contacts WHERE user_key = ? AND created_at >= ?",
-    [userKey, since],
-  );
-  return Number(rows[0]?.n ?? 0);
-}
-
-/** Calendar-day count retained for older callers and history diagnostics. */
-export async function countDailyContacts(userKey: string, day = dailyKey()): Promise<number> {
-  await ensureDb();
-  const rows = await db().query<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM daily_contacts WHERE user_key = ? AND day = ?",
-    [userKey, day],
-  );
-  return Number(rows[0]?.n ?? 0);
-}
-
-export async function recordDailyContacts(
-  userKey: string,
-  businessIds: string[],
-  day = dailyKey(),
-): Promise<number> {
-  await ensureDb();
-  const ids = [...new Set(businessIds.map((id) => id.trim()).filter(Boolean))];
-  if (ids.length > 0) {
-    const createdAt = nowIso();
-    const statements: Statement[] = ids.map((id) => ({
-      sql: `INSERT OR IGNORE INTO daily_contacts (user_key, day, business_id, created_at)
-            VALUES (?, ?, ?, ?)`,
-      args: [userKey, day, id, createdAt],
-    }));
-    for (let index = 0; index < statements.length; index += 500) {
-      await db().batch(statements.slice(index, index + 500));
-    }
-  }
-
-  // Keep only the last 14 days of quota bookkeeping/history.
-  const cutoff = dailyKey(new Date(Date.now() - 14 * 24 * 60 * 60 * 1_000));
-  await db().run("DELETE FROM daily_contacts WHERE day < ?", [cutoff]);
-  return countWindowContacts(userKey);
-}
-
-export interface HistoryRow extends BusinessDbRow {
-  day: string;
-  shown_at: string;
-}
-
-/** The contacts already fetched by this user key, newest first. */
-export async function listDailyContacts(
-  userKey: string,
-  days = 7,
-  limit = 200,
-): Promise<HistoryRow[]> {
-  await ensureDb();
-  const windowDays = Math.max(1, Math.min(days, 14));
-  const cutoff = dailyKey(new Date(Date.now() - (windowDays - 1) * 24 * 60 * 60 * 1_000));
-  return db().query<HistoryRow>(
-    `SELECT b.*, d.day AS day, d.created_at AS shown_at
-     FROM daily_contacts d
-     JOIN businesses b ON b.id = d.business_id
-     WHERE d.user_key = ? AND d.day >= ?
-     ORDER BY d.day DESC, d.created_at DESC, b.name COLLATE NOCASE ASC
-     LIMIT ?`,
-    [userKey, cutoff, Math.max(1, Math.min(limit, 500))],
+export async function setSetting(key: string, value: string): Promise<void> {
+  await run(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?,?,?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [key, value, nowIso()],
   );
 }
 
-/**
- * The exact contacts from the most recent fetch. Every row inserted for one
- * search shares the same `created_at`, so this restores the last result set on
- * the home page after a reload without exposing another email's history.
- */
-export async function listLatestContactBatch(
-  userKey: string,
-  limit = 30,
-): Promise<HistoryRow[]> {
-  await ensureDb();
-  return db().query<HistoryRow>(
-    `SELECT b.*, d.day AS day, d.created_at AS shown_at
-     FROM daily_contacts d
-     JOIN businesses b ON b.id = d.business_id
-     WHERE d.user_key = ?
-       AND d.created_at = (
-         SELECT MAX(created_at) FROM daily_contacts WHERE user_key = ?
-       )
-     ORDER BY b.name COLLATE NOCASE ASC
-     LIMIT ?`,
-    [userKey, userKey, Math.max(1, Math.min(limit, 50))],
-  );
+export async function getAllSettings(): Promise<Record<string, string>> {
+  const rows = await query<{ key: string; value: string }>("SELECT key, value FROM settings");
+  return Object.fromEntries(rows.map((row) => [row.key, row.value]));
 }
 
-export async function recordSearchEvent(userKey: string): Promise<void> {
-  await ensureDb();
-  const now = nowIso();
-  await db().run("INSERT INTO search_events (user_key, created_at) VALUES (?, ?)", [userKey, now]);
-  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1_000).toISOString();
-  await db().run("DELETE FROM search_events WHERE created_at < ?", [cutoff]);
-}
-
-/** Validate every stored email; invalid rows lose the address. */
-export async function validateStoredEmails(
-  options: { force?: boolean } = {},
-): Promise<{ checked: number; valid: number; invalid: number }> {
-  await ensureDb();
-  const rows = await db().query<{ id: string; email: string }>(
-    `SELECT id, email FROM businesses
-     WHERE email IS NOT NULL AND TRIM(email) <> ''
-       ${options.force ? "" : "AND email_validated_at IS NULL"}
-     ORDER BY updated_at ASC`,
+/** Atomically add to a numeric setting counter (used for verification progress). */
+export async function incrementSetting(key: string, delta = 1): Promise<void> {
+  await run(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       value = CAST(CAST(COALESCE(NULLIF(settings.value, ''), '0') AS INTEGER) + ? AS INTEGER),
+       updated_at = excluded.updated_at`,
+    [key, String(Math.trunc(delta)), nowIso(), Math.trunc(delta)],
   );
-
-  let valid = 0;
-  let invalid = 0;
-  const now = nowIso();
-
-  for (let index = 0; index < rows.length; index += 10) {
-    const chunk = rows.slice(index, index + 10);
-    const results = await Promise.all(
-      chunk.map(async (row) => ({ row, validation: await validateEmail(row.email) })),
-    );
-    const statements: Statement[] = [];
-    for (const { row, validation } of results) {
-      if (validation.valid) {
-        valid += 1;
-        statements.push({
-          sql: `UPDATE businesses SET email_validated_at = ?, email_validation = ?, updated_at = ?
-                WHERE id = ?`,
-          args: [now, validation.method, now, row.id],
-        });
-      } else {
-        invalid += 1;
-        statements.push({
-          sql: `UPDATE businesses
-                SET email = NULL, email_source = NULL, email_is_role = 0,
-                    email_validated_at = NULL, email_validation = ?, updated_at = ?
-                WHERE id = ?`,
-          args: [validation.reason, now, row.id],
-        });
-      }
-    }
-    await db().batch(statements);
-  }
-
-  return { checked: rows.length, valid, invalid };
 }

@@ -31,6 +31,9 @@
 /data/*
 !/data/.gitkeep
 
+# locally generated application secrets (never commit)
+/.aplify/
+
 # debug
 npm-debug.log*
 yarn-debug.log*
