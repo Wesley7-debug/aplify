@@ -536,9 +536,11 @@ async function handleCampaignGeneration(ctx: JobContext): Promise<HandlerOutcome
     ctx.log("warn", "Campaign generation skipped because automation is paused.", { reason });
     return { complete: true, summary: { generated: 0, skipped: 0, paused: true, reason } };
   }
-  const payload = parseJson<{ day?: string }>(ctx.job.payload, {});
+  const payload = parseJson<{ day?: string; source?: string; cycleKey?: string }>(ctx.job.payload, {});
   const day = payload.day || dayKey();
-  const result = await generateAiCampaignAndMessages({ day, log: ctx.log });
+  const autopilot = await isAiAutopilotEnabled().catch(() => false);
+  const actor = payload.source === "admin" ? "admin" : autopilot || payload.source === "autopilot" || payload.cycleKey ? "autopilot" : undefined;
+  const result = await generateAiCampaignAndMessages({ day, actor, log: ctx.log });
   const summary = { ...result.messages, aiCampaign: result.ai };
   await ctx.checkpoint({ progress: { ...summary } });
   return { complete: true, summary };

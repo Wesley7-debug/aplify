@@ -27,6 +27,22 @@ export interface ProviderVerificationResult {
  * (`valid`, `invalid`, `risky`, `catch_all` or `unknown`). No provider is
  * assumed or silently selected, and paid provider terms are the owner's.
  */
+function readStatusPath(payload: Record<string, unknown>, path: string): string {
+  let current: unknown = payload;
+  for (const part of path.split(".").map((item) => item.trim()).filter(Boolean)) {
+    if (!current || typeof current !== "object" || Array.isArray(current)) return "";
+    if (!Object.prototype.hasOwnProperty.call(current, part)) return "";
+    current = (current as Record<string, unknown>)[part];
+  }
+  return typeof current === "string" || typeof current === "number" ? String(current) : "";
+}
+
+function providerStatus(payload: Record<string, unknown>): string {
+  const statusPath = (process.env.EMAIL_VERIFICATION_PROVIDER_STATUS_PATH ?? "").trim();
+  const fromPath = statusPath ? readStatusPath(payload, statusPath) : "";
+  return (fromPath || String(payload.status ?? payload.result ?? payload.state ?? "")).trim().toLowerCase();
+}
+
 export async function runExternalVerificationProvider(
   email: string,
   options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
@@ -46,18 +62,32 @@ export async function runExternalVerificationProvider(
   }
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? Number(process.env.EMAIL_VERIFICATION_PROVIDER_TIMEOUT_MS || 10_000);
+  const method = (process.env.EMAIL_VERIFICATION_PROVIDER_METHOD ?? "POST").trim().toUpperCase() === "GET" ? "GET" : "POST";
+  const apiKey = (process.env.EMAIL_VERIFICATION_PROVIDER_API_KEY ?? "").trim();
+  const keyQueryParam = (process.env.EMAIL_VERIFICATION_PROVIDER_KEY_QUERY_PARAM ?? "").trim();
+  const emailParam = (process.env.EMAIL_VERIFICATION_PROVIDER_EMAIL_PARAM ?? "email").trim() || "email";
+
+  let requestUrl = endpoint;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const init: RequestInit = {
+    method,
+    signal: AbortSignal.timeout(Number.isFinite(timeoutMs) && timeoutMs >= 500 ? timeoutMs : 10_000),
+  };
+
+  if (method === "GET") {
+    const url = new URL(endpoint.replace("{email}", encodeURIComponent(email)));
+    if (!endpoint.includes("{email}")) url.searchParams.set(emailParam, email);
+    if (apiKey && keyQueryParam) url.searchParams.set(keyQueryParam, apiKey);
+    requestUrl = url.toString();
+  } else {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify({ email });
+  }
+  if (apiKey && !keyQueryParam) headers.Authorization = `Bearer ${apiKey}`;
+  init.headers = headers;
+
   try {
-    const response = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(process.env.EMAIL_VERIFICATION_PROVIDER_API_KEY
-          ? { Authorization: `Bearer ${process.env.EMAIL_VERIFICATION_PROVIDER_API_KEY}` }
-          : {}),
-      },
-      body: JSON.stringify({ email }),
-      signal: AbortSignal.timeout(Number.isFinite(timeoutMs) && timeoutMs >= 500 ? timeoutMs : 10_000),
-    });
+    const response = await fetchImpl(requestUrl, init);
     const raw = await response.text();
     if (!response.ok) {
       return {
@@ -81,7 +111,7 @@ export async function runExternalVerificationProvider(
         detail: { body: raw.slice(0, 300) },
       };
     }
-    const rawStatus = String(parsed.status ?? parsed.result ?? parsed.state ?? "").trim().toLowerCase();
+    const rawStatus = providerStatus(parsed);
     const mapped: EmailVerificationStatus =
       ["valid", "deliverable", "ok", "safe"].includes(rawStatus)
         ? "valid"

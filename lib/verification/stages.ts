@@ -172,12 +172,25 @@ export async function stage2Verify(rawEmail: string, deps: VerificationDeps = {}
       };
     case "unknown":
     case "blocked":
-    default:
+    default: {
+      // A network/timeout failure is an infrastructure problem, not evidence
+      // that the mailbox is bad. Keep the row retryable instead of purging a
+      // whole backlog because outbound port 25 is temporarily unavailable.
+      const infrastructureError = Boolean(probe.error);
+      if (infrastructureError) {
+        return {
+          passed: false,
+          retryable: true,
+          reason: `SMTP verification unavailable (${probe.error ?? probe.outcome}); the address will be retried.`,
+          checks: { ...checks, mailbox: "verification_unavailable", infrastructure: true },
+        };
+      }
       return {
         passed: false,
         retryable: false,
         reason: `Mailbox could not be verified (${probe.outcome}). Uncertain addresses are rejected from the high-confidence pool.`,
         checks: { ...checks, mailbox: "unknown" },
       };
+    }
   }
 }

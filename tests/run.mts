@@ -511,6 +511,13 @@ test("verification stages: independent DNS/MX + SMTP signals and uncertain outco
   const blocked = await stages.stage2Verify("owner@acme.com", { ...stage2Base, smtpProbe: async () => smtpResult("blocked") });
   assert.equal(blocked.passed, false);
   assert.equal(blocked.retryable, false);
+  const networkTimeout = await stages.stage2Verify("owner@acme.com", {
+    ...stage2Base,
+    smtpProbe: async () => ({ ...smtpResult("unknown"), error: "SMTP timeout" }),
+  });
+  assert.equal(networkTimeout.passed, false);
+  assert.equal(networkTimeout.retryable, true);
+  assert.equal(networkTimeout.checks.infrastructure, true);
   const disabled = await stages.stage2Verify("owner@acme.com", { ...stage2Base, smtpEnabled: false });
   assert.equal(disabled.passed, false);
   assert.equal(disabled.retryable, false);
@@ -2062,6 +2069,24 @@ test("V5 verification provider: maps explicit statuses and reports missing confi
     const missing = await verificationProvider.runExternalVerificationProvider("valid@acme.co");
     assert.equal(missing?.status, "provider_error");
     assert.equal(missing?.outcome, "provider_not_configured");
+
+    process.env.EMAIL_VERIFICATION_PROVIDER_API_URL = "https://provider.test/verify?mode=full";
+    process.env.EMAIL_VERIFICATION_PROVIDER_METHOD = "GET";
+    process.env.EMAIL_VERIFICATION_PROVIDER_KEY_QUERY_PARAM = "apikey";
+    process.env.EMAIL_VERIFICATION_PROVIDER_STATUS_PATH = "data.deliverability";
+    const getFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      assert.equal(init?.method, "GET");
+      assert.equal(url.searchParams.get("email"), "get@acme.co");
+      assert.equal(url.searchParams.get("apikey"), "secret-key");
+      return new Response(JSON.stringify({ data: { deliverability: "deliverable" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    process.env.EMAIL_VERIFICATION_PROVIDER_API_KEY = "secret-key";
+    const getResult = await verificationProvider.runExternalVerificationProvider("get@acme.co", { fetchImpl: getFetch });
+    assert.equal(getResult?.status, "valid");
   } finally {
     restoreEnv();
   }
