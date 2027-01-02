@@ -40,9 +40,12 @@ npm run build
 npm run test:acceptance
 
 npm run worker                 # long-running durable worker
+npm run worker:install         # Windows: start it now and at each sign-in
 npm run inspect:pipeline       # read-only remote/local pipeline counts
 npm run check:dashboard        # run dashboard aggregation against configured DB
 npm run seed:verify -- --limit=25 --minutes=4 --concurrency=2
+npm run screen:prospects -- --limit=20 --delay-ms=6500
+npm run provider:check -- person@example.com
 npm run diagnose:email -- person@example.com
 ```
 
@@ -90,7 +93,7 @@ SMTP_HELO_DOMAIN=mail.your-domain.example
 SMTP_PROBE_FROM=verify@your-domain.example
 ```
 
-Outbound port 25 is commonly blocked by residential networks and many serverless/hosting providers. In that case SMTP returns `unknown`/timeout and addresses do **not** become qualified leads. Use a host/network that permits responsible outbound SMTP verification, or configure an explicit provider:
+Outbound port 25 is commonly blocked by residential networks and many serverless/hosting providers. If Stage 1 syntax and DNS/MX checks pass but SMTP cannot prove the inbox, Aplify saves the sourced address as `unconfirmed` and allows it into the conservative outreach queue. A clear invalid result still blocks sending. Configure a provider or a host/network with outbound SMTP access to confirm more inboxes:
 
 ```bash
 EMAIL_VERIFICATION_PROVIDER=generic_http
@@ -105,7 +108,17 @@ EMAIL_VERIFICATION_PROVIDER_KEY_QUERY_PARAM=     # e.g. api_key for GET provider
 EMAIL_VERIFICATION_PROVIDER_STATUS_PATH=status   # e.g. data.deliverability
 ```
 
-The generic adapter sends `{"email":"..."}` for POST by default, or query parameters for GET. It maps common status values to `valid`, `invalid`, `risky`, `catch_all`, `unknown` and `provider_error`. Aplify does not silently select or sign up for a paid provider. Review the provider's price, terms, data-retention policy and GDPR/regional-law obligations before enabling it.
+The generic adapter sends `{"email":"..."}` for POST by default, or query/path parameters for GET. It maps common status values to `valid`, `invalid`, `risky`, `catch_all`, `unknown` and `provider_error`. EasyEmailAPI responses are normalized explicitly; when its free plan returns `inbox_check_enabled: false`, syntax/MX-valid sourced addresses are stored as `unconfirmed` and enter conservative outreach. `valid` is reserved for provider-confirmed inboxes or a received reply. Hard bounces and opt-outs remain blocked.
+
+To screen an already-discovered queue backlog while preserving provider outcomes in the `leads` table:
+
+```bash
+npm run screen:prospects -- --limit=20 --delay-ms=6500
+```
+
+Provider-invalid rows remain screened for review. Source-backed rows that pass syntax and DNS/MX but have no inbox proof are active with `email_status='unconfirmed'` and are eligible for outreach. The worker's verification job uses this screening path automatically when `EMAIL_VERIFICATION_PROVIDER` is non-`builtin`.
+
+Aplify does not silently select or sign up for a paid provider. Review the provider's price, terms, data-retention policy and GDPR/regional-law obligations before enabling it.
 
 ### Discovery and notifications
 
@@ -186,6 +199,13 @@ Sending enforces:
 
 The current database has `UNIQUE(email)` and `UNIQUE(business_key)` on both `outreach_messages` and `outreach_history`. This is a strong one-initial-email-per-prospect guarantee. The `max_emails_per_prospect` setting is validated and checked, but true multi-message follow-up sequences require a future schema change to allow multiple ledger rows per prospect. Replies and opt-outs already pause/stop further contact state.
 
+For a newly connected Gmail account, apply the conservative warm-up profile with:
+
+```bash
+npm run safe:sending            # 5/day, 1/hour, 30s delay, guard on; leaves toggle unchanged
+npm run safe:sending -- --disable
+```
+
 ### 6. Gmail sync, replies and bounces
 
 Gmail SMTP sends through the connected account and stores Gmail message/thread/RFC IDs, prospect ID, campaign ID, timestamp, outcome and outreach status. IMAP sync scans replies and DSN bounces, links them by message/recipient, classifies replies, stores a short excerpt, marks the lead replied, updates bounce state and suppresses opt-outs. Sent Gmail messages are never deleted by cleanup.
@@ -206,15 +226,15 @@ The deliverability module checks public SPF, DKIM and DMARC DNS records, records
 }
 ```
 
-Set `CRON_SECRET` in Vercel. Vercel sends it as `Authorization: Bearer <CRON_SECRET>`, and `/api/cron/daily` validates it. The route enqueues the current idempotent cycle and runs only a short bounded worker pass after the response; it does not run hours of work in one function.
+Set `CRON_SECRET` in Vercel. Vercel sends it as `Authorization: Bearer <CRON_SECRET>`, and `/api/cron/daily` validates it. The route enqueues the current idempotent cycle and runs a bounded worker pass before returning. The worker checkpoints jobs so later invocations can continue the backlog.
 
 Vercel plan limits and cron frequency change over time, so check the current Vercel Cron/Schedules limits. The committed daily schedule is intentionally conservative. For the full 12-hour cycle and faster queue draining, use one of:
 
-1. **Standalone worker on an always-on machine/VM/container:** `npm run worker`. It enqueues the current cycle itself and drains jobs. Use systemd, PM2, Windows Task Scheduler or a container restart policy so it survives logout/reboot.
+1. **Standalone worker on an always-on machine/VM/container:** `npm run worker`. It enqueues the current cycle itself and drains jobs. On Windows, `npm run worker:install` registers and starts a current-user Task Scheduler job at sign-in, with automatic restart. Keep that machine on and connected to the database.
 2. **External scheduler:** call `/api/cron/daily` every 12 hours and `/api/cron/worker` every 5–15 minutes with `Authorization: Bearer $CRON_SECRET` or `X-Cron-Secret`.
 3. **Vercel Pro/modern Schedules:** increase `/api/cron/daily` frequency and add frequent `/api/cron/worker` invocations if the plan and function duration limits permit.
 
-A daily Vercel ping alone is safe but may not drain a large verification/sending backlog quickly because each invocation performs only a short bounded pass.
+A daily Vercel ping alone may not drain a large verification/sending backlog quickly. Each invocation now processes up to 50 jobs or 45 seconds; use the continuous `npm run worker` process on an always-on machine or frequent `/api/cron/worker` calls for prompt processing.
 
 ### Deploy checklist
 

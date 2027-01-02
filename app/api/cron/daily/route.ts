@@ -1,4 +1,4 @@
-import { after, connection } from "next/server";
+import { connection } from "next/server";
 import { authorizeCron } from "@/lib/cron-auth";
 import { dayKey } from "@/lib/automation";
 import { recordCronRun } from "@/lib/workflow";
@@ -27,20 +27,14 @@ async function handle(request: Request): Promise<Response> {
       triggeredAt: new Date().toISOString(),
     });
 
-    // Long work is never done inline: only a bounded worker pass runs after
-    // the response. A standalone `npm run worker` (or /api/cron/worker) drains
-    // the persistent queue even if this invocation is cut short.
-    after(async () => {
-      try {
-        await processDueJobs({
-          workerId: "cron-daily",
-          timeBudgetMs: 20_000,
-          jobTimeBudgetMs: 20_000,
-          maxJobs: 4,
-        });
-      } catch (error) {
-        console.error("[cron/daily] worker pass failed:", error instanceof Error ? error.message : error);
-      }
+    // Run the worker before returning. `after()` is best effort and can be
+    // dropped when a serverless instance stops, leaving durable jobs pending
+    // with no visible failure. The worker itself checkpoints every job.
+    const worker = await processDueJobs({
+      workerId: "cron-daily",
+      timeBudgetMs: 45_000,
+      jobTimeBudgetMs: 40_000,
+      maxJobs: 50,
     });
 
     return Response.json(
@@ -52,9 +46,10 @@ async function handle(request: Request): Promise<Response> {
         created,
         deduped: !created,
         status: job.status,
+        worker,
         message: created
-          ? "Automation cycle enqueued. Background processing resumes automatically."
-          : "This automation cycle already exists; returned the existing job.",
+          ? "Automation cycle enqueued and a bounded worker pass completed."
+          : "This automation cycle already exists; a bounded worker pass completed.",
       },
       { headers: { "Cache-Control": "no-store" } },
     );

@@ -49,14 +49,23 @@ export async function reverifyLead(
   const nowText = now.toISOString();
   const storedExpiry = lead.verification_expires_at || lead.expires_at;
   const stale = options.force || !storedExpiry || Date.parse(storedExpiry) <= now.getTime();
-  if (!stale && lead.email_status === "valid" && lead.status === "active") {
-    return { outcome: "fresh", status: "valid" };
+  if (!stale && ["valid", "unconfirmed"].includes(lead.email_status) && lead.status === "active") {
+    return { outcome: "fresh", status: lead.email_status as "valid" | "unconfirmed" };
   }
   const deps = options.deps ?? {};
   const stage1 = await stage1Verify(lead.email, deps);
   if (!stage1.passed) {
     const status = statusFromStageReason(stage1.reason);
     if (stage1.retryable) {
+      if (lead.email_status === "unconfirmed") {
+        const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+        await run(
+          `UPDATE leads SET status = 'active', email_status = 'unconfirmed', stage1_summary = ?,
+             verification_expires_at = ?, expires_at = ?, updated_at = ? WHERE id = ?`,
+          [summarizeStage(stage1), expiresAt, expiresAt, nowText, lead.id],
+        );
+        return { outcome: "fresh", status: "unconfirmed", reason: stage1.reason ?? undefined };
+      }
       await run(
         `UPDATE leads SET email_status = ?, verification_provider = COALESCE(verification_provider, 'builtin'),
            stage1_summary = ?, updated_at = ? WHERE id = ?`,
@@ -98,6 +107,7 @@ export async function reverifyLead(
     stage2 = await stage2Verify(lead.email, deps);
     const smtp = stage2.checks.smtp as { outcome?: string } | undefined;
     status = statusFromSmtpOutcome(smtp?.outcome, stage2.passed, stage2.retryable);
+    if (!stage2.passed && /domain\/mx recheck failed/i.test(stage2.reason ?? "")) status = "invalid";
   }
 
   if (stage2.passed) {
@@ -113,15 +123,17 @@ export async function reverifyLead(
     return { outcome: "verified", status: "valid" };
   }
 
-  if (stage2.retryable) {
-    const retryStatus: EmailVerificationStatus = status === "unknown" ? "provider_error" : status;
+  if (status !== "invalid") {
+    const expiryDays = await getVerificationExpiryDays();
+    const expiresAt = new Date(now.getTime() + expiryDays * 24 * 60 * 60 * 1000).toISOString();
     await run(
       `UPDATE leads
-       SET email_status = ?, verification_provider = ?, stage2_summary = ?, updated_at = ?
+       SET status = 'active', email_status = 'unconfirmed', verification_provider = ?,
+           stage1_summary = ?, stage2_summary = ?, verification_expires_at = ?, expires_at = ?, updated_at = ?
        WHERE id = ?`,
-      [retryStatus, provider, summarizeStage(stage2), nowText, lead.id],
+      [provider, summarizeStage(stage1), summarizeStage(stage2), expiresAt, expiresAt, nowText, lead.id],
     );
-    return { outcome: "retryable", status: retryStatus, reason: stage2.reason ?? undefined };
+    return { outcome: "fresh", status: "unconfirmed", reason: stage2.reason ?? undefined };
   }
 
   await run(
@@ -203,8 +215,8 @@ export async function ensureLeadFreshForSend(
   if (lead.status !== "active") {
     return { ok: false, outcome: "lead_inactive", reason: `Lead status is ${lead.status}.` };
   }
-  if (lead.email_status !== "valid") {
-    return { ok: false, outcome: "email_not_valid", reason: `Lead email status is ${lead.email_status}.` };
+  if (!['valid', 'unconfirmed'].includes(lead.email_status)) {
+    return { ok: false, outcome: "email_not_sendable", reason: `Lead email status is ${lead.email_status}.` };
   }
   const result = await reverifyLead(lead, { deps: options.deps, now: options.now });
   if (result.outcome === "fresh" || result.outcome === "verified") return { ok: true, outcome: result.outcome };

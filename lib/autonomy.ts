@@ -122,8 +122,11 @@ export async function getProspectProgress(): Promise<ProspectProgress> {
   );
   const byStatus: Record<string, number> = {};
   for (const row of rows) byStatus[row.email_status || "unknown"] = Number(row.n ?? 0);
-  const qualified = rows.reduce((sum, row) => sum + Number(row.n ?? 0), 0);
   const verifiedValid = byStatus.valid ?? 0;
+  // The 1,000-prospect milestone counts qualified, sendable, verified rows.
+  // Screened risky/unknown/invalid contacts remain visible in the database but
+  // must not inflate the qualified target.
+  const qualified = verifiedValid;
   const reachedAt = await getSetting("prospect_milestone_1000_reached_at", "");
   return {
     qualified,

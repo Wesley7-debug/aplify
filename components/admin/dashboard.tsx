@@ -204,7 +204,7 @@ function toneFor(status: string): string {
   if (["rejected", "failed", "failed_permanent", "bounced", "error", "paused", "false", "blocked"].includes(value)) {
     return "bg-danger-50 text-danger-700 border-danger-100";
   }
-  if (["pending", "queued", "retry", "sending", "running", "unverified", "skipped", "replied"].includes(value)) {
+  if (["pending", "queued", "retry", "sending", "running", "unverified", "unconfirmed", "skipped", "replied"].includes(value)) {
     return "bg-caution-50 text-caution-700 border-caution-100";
   }
   if (["unsubscribed", "has_website"].includes(value)) {
@@ -964,9 +964,9 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
           <div className="space-y-5">
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <Stat
-                label="Qualified prospects"
+                label="Sendable qualified"
                 value={`${data.prospects.qualified.toLocaleString()} / ${data.prospects.target.toLocaleString()}`}
-                hint={`${data.prospects.verifiedValid.toLocaleString()} valid verified · ${data.prospects.remaining.toLocaleString()} to target${data.prospects.milestoneReached ? ` · milestone reached ${fmtDate(data.prospects.milestoneReachedAt)}` : ""}`}
+                hint={`${data.prospects.verifiedValid.toLocaleString()} provider/reply confirmed · ${(counts.leads.byEmailStatus.unconfirmed ?? 0).toLocaleString()} unconfirmed and sendable · ${data.prospects.remaining.toLocaleString()} verified target remaining${data.prospects.milestoneReached ? ` · milestone ${fmtDate(data.prospects.milestoneReachedAt)}` : ""}`}
               />
               <Stat label="Discovery & staging" value={counts.businesses.active} hint={`${counts.businesses.unverified.toLocaleString()} awaiting website check · ${counts.businesses.noWebsite.toLocaleString()} no-website · mode ${data.scheduler.qualificationMode === "any_legitimate" ? "any legitimate" : "no website"}`} />
               <Stat label="Verification progress" value={`${counts.queue.qualified.toLocaleString()} / ${counts.queue.total.toLocaleString()}`} hint={`${counts.queue.pending.toLocaleString()} pending · ${counts.queue.rejected.toLocaleString()} rejected · expiry ${data.settings.verification_expiry_days ?? "30"}d`} />
@@ -1241,7 +1241,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <Stat label="Total discovered" value={data.discovery.totalDiscovered.toLocaleString()} hint="Cumulative new businesses stored from public sources" />
               <Stat label="Staging businesses" value={counts.businesses.active.toLocaleString()} hint={`${counts.businesses.unverified.toLocaleString()} awaiting website check · ${counts.businesses.noWebsite.toLocaleString()} no-website`} />
-              <Stat label="Qualified prospects" value={`${data.prospects.qualified.toLocaleString()} / ${data.prospects.target.toLocaleString()}`} hint={`${data.prospects.verifiedValid.toLocaleString()} valid verified · mode ${data.scheduler.qualificationMode === "any_legitimate" ? "any legitimate" : "no website"}`} />
+              <Stat label="Unconfirmed / confirmed" value={`${(counts.leads.byEmailStatus.unconfirmed ?? 0).toLocaleString()} / ${data.prospects.verifiedValid.toLocaleString()}`} hint={`${counts.leads.total.toLocaleString()} lead rows · unconfirmed leads can enter outreach · mode ${data.scheduler.qualificationMode === "any_legitimate" ? "any legitimate" : "no website"}`} />
               <Stat label="Rejected (cumulative)" value={counts.queue.rejected.toLocaleString()} hint="Rejected email/contact data purged; reason summaries kept" />
             </div>
 
@@ -1602,15 +1602,15 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
         {section === "leads" ? (
           <div className="space-y-5">
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-              <Stat label="Qualified prospects" value={`${data.prospects.qualified.toLocaleString()} / ${data.prospects.target.toLocaleString()}`} hint={`${data.prospects.verifiedValid.toLocaleString()} valid verified · ${data.prospects.remaining.toLocaleString()} remaining to target`} />
-              <Stat label="Active leads" value={counts.leads.active} hint={`${counts.leads.expired} expired · mode ${data.scheduler.qualificationMode === "any_legitimate" ? "any legitimate" : "no website"}`} />
-              <Stat label="Email statuses" value={`${(counts.leads.byEmailStatus.valid ?? 0).toLocaleString()} valid`} hint={Object.entries(counts.leads.byEmailStatus).filter(([key]) => key !== "valid").map(([key, n]) => `${key} ${n}`).join(" · ") || "Only valid/fresh emails are sendable"} />
+              <Stat label="Verified target progress" value={`${data.prospects.qualified.toLocaleString()} / ${data.prospects.target.toLocaleString()}`} hint={`${data.prospects.verifiedValid.toLocaleString()} provider/reply confirmed · ${data.prospects.remaining.toLocaleString()} remaining to verified target`} />
+              <Stat label="Screened prospects" value={(counts.leads.byStatus.screened ?? 0).toLocaleString()} hint={`${counts.leads.total.toLocaleString()} total lead rows · ${counts.leads.active.toLocaleString()} active sendable · ${counts.leads.expired.toLocaleString()} expired`} />
+              <Stat label="Email statuses" value={`${(counts.leads.byEmailStatus.valid ?? 0).toLocaleString()} confirmed`} hint={`${(counts.leads.byEmailStatus.unconfirmed ?? 0).toLocaleString()} unconfirmed are also eligible for outreach · ${Object.entries(counts.leads.byEmailStatus).filter(([key]) => !["valid", "unconfirmed"].includes(key)).map(([key, n]) => `${key} ${n}`).join(" · ")}`} />
               <Stat label="Messages queued / retrying" value={counts.messages.queued + counts.messages.retry} hint={`${counts.messages.sent} sent · ${counts.messages.failedPermanent} permanently failed`} />
               <Stat label="Outreach lifecycle" value={Object.entries(counts.leads.byOutreachStatus).map(([key, n]) => `${key.replaceAll("_", " ")} ${n}`).slice(0, 2).join(" · ") || "none"} hint={`replied ${counts.outreach.replied} · bounced ${counts.outreach.bounced} · unsubscribed ${counts.outreach.unsubscribed}`} />
             </div>
             <Card
-              title="Qualified prospects"
-              subtitle="Rows appear only after explicit verification status, qualification scoring, freshness, website mode and suppression/duplicate checks. Syntax/MX alone is never treated as mailbox proof; stale records are re-verified before sending."
+              title="Prospect records"
+              subtitle="Active leads include provider/reply-confirmed addresses and source-backed unconfirmed addresses that passed syntax and DNS/MX checks. Definite invalids, bounces and opt-outs remain blocked."
             >
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1280px] text-left text-xs">
@@ -2535,7 +2535,7 @@ export function AdminDashboard({ initialData }: { initialData: DashboardData | n
 
             <Card
               title="Sending, verification & safety settings"
-              subtitle="Conservative defaults: 15/day (max 50), 2s delay between sends, automatic pause when the 30-day bounce rate exceeds the threshold after the minimum sample."
+              subtitle="Conservative limits are configurable. The safest warm-up profile is 5/day, 1/hour, 30s delay and one email per prospect; automatic bounce monitoring pauses sending when risk exceeds the threshold."
               action={
                 <Button size="sm" variant="ghost" disabled={!settingsDirty} onClick={() => { setSettingsEdits({}); }}>
                   Reset unsaved

@@ -2087,6 +2087,22 @@ test("V5 verification provider: maps explicit statuses and reports missing confi
     process.env.EMAIL_VERIFICATION_PROVIDER_API_KEY = "secret-key";
     const getResult = await verificationProvider.runExternalVerificationProvider("get@acme.co", { fetchImpl: getFetch });
     assert.equal(getResult?.status, "valid");
+
+    const easyFetch = (async () => new Response(JSON.stringify({
+      email: "easy@gmail.com",
+      valid: true,
+      valid_mx: true,
+      disposable: false,
+      role: false,
+      catch_all: false,
+      score: 60,
+      inbox_exists: false,
+      inbox_check_enabled: false,
+    }), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+    const easyResult = await verificationProvider.runExternalVerificationProvider("easy@gmail.com", { fetchImpl: easyFetch });
+    assert.equal(easyResult?.provider, "easyemailapi");
+    assert.equal(easyResult?.status, "risky");
+    assert.equal(easyResult?.outcome, "mx_valid_inbox_check_disabled");
   } finally {
     restoreEnv();
   }

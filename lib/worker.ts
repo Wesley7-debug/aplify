@@ -23,11 +23,13 @@ import { qualifyPendingWebsites } from "@/lib/qualify";
 import { processVerificationQueue } from "@/lib/verification/queue";
 import { enrichPendingBusinesses } from "@/lib/discovery/enrichment";
 import { reverifyStaleLeads } from "@/lib/verification/reverify";
+import { promoteMxVerifiedScreenedLeads, screenPendingWithProvider } from "@/lib/verification/screen";
 import { runDeliverabilityCheck } from "@/lib/deliverability";
 import {
   currentCycleKey,
   getDiscoveryFilters,
   getQualificationMode,
+  getVerificationProviderName,
   isDiscoveryEnabled,
   isSendingEnabled,
   recordCycleState,
@@ -443,6 +445,26 @@ async function handleVerification(ctx: JobContext): Promise<HandlerOutcome> {
   if (cycleWindowEnded(ctx)) {
     return { complete: true, summary: { deferred: true, reason: "cycle_window_ended" } };
   }
+
+  const providerName = await getVerificationProviderName();
+  if (providerName !== "builtin") {
+    const promoted = await promoteMxVerifiedScreenedLeads();
+    if (promoted > 0) ctx.log("info", `Promoted ${promoted} sourced, MX-verified legacy leads to unconfirmed outreach.`);
+    // Respect provider rate limits while retaining source-backed MX-valid
+    // addresses as unconfirmed when the provider cannot check the inbox.
+    const result = await screenPendingWithProvider({
+      limit: 10,
+      delayMs: 6_500,
+      deadline: cycleDeadline(ctx),
+      log: ctx.log,
+    });
+    await ctx.checkpoint({ progress: { stage: "provider_screening", provider: providerName, ...result } });
+    if (result.remaining > 0 && !cycleWindowEnded(ctx)) {
+      return { rescheduleInMs: 30_000, summary: { provider: providerName, ...result } };
+    }
+    return { complete: true, summary: { provider: providerName, ...result } };
+  }
+
   const concurrency = Math.max(1, Math.min(16, Math.floor(await getNumberSetting("verification_concurrency", 4))));
   const deadline = cycleDeadline(ctx);
   const totals = { processed: 0, qualified: 0, rejected: 0, retried: 0, skipped: 0, remaining: 0 };
@@ -600,10 +622,10 @@ async function handleCleanup(ctx: JobContext): Promise<HandlerOutcome> {
 const DAILY_CHILDREN: Array<{ type: PipelineJobType; priority: number; maxAttempts: number }> = [
   { type: "discovery", priority: 2, maxAttempts: 2 },
   { type: "website_qualification", priority: 3, maxAttempts: 2 },
-  { type: "verification", priority: 4, maxAttempts: 3 },
+  { type: "verification", priority: 2, maxAttempts: 3 },
   { type: "gmail_sync", priority: 5, maxAttempts: 2 },
-  { type: "campaign_generation", priority: 6, maxAttempts: 2 },
-  { type: "gmail_send", priority: 7, maxAttempts: 3 },
+  { type: "campaign_generation", priority: 3, maxAttempts: 2 },
+  { type: "gmail_send", priority: 4, maxAttempts: 3 },
   { type: "cleanup", priority: 8, maxAttempts: 2 },
 ];
 
@@ -642,12 +664,12 @@ const CYCLE_CHILDREN: Array<{ type: PipelineJobType; priority: number; maxAttemp
   { type: "discovery", priority: 2, maxAttempts: 2 },
   { type: "website_qualification", priority: 3, maxAttempts: 2 },
   { type: "website_enrichment", priority: 4, maxAttempts: 2 },
-  { type: "verification", priority: 5, maxAttempts: 3 },
+  { type: "verification", priority: 2, maxAttempts: 3 },
   { type: "lead_reverification", priority: 6, maxAttempts: 2 },
   { type: "deliverability_check", priority: 7, maxAttempts: 2 },
   { type: "gmail_sync", priority: 8, maxAttempts: 2 },
-  { type: "campaign_generation", priority: 9, maxAttempts: 2 },
-  { type: "gmail_send", priority: 10, maxAttempts: 3 },
+  { type: "campaign_generation", priority: 3, maxAttempts: 2 },
+  { type: "gmail_send", priority: 4, maxAttempts: 3 },
   { type: "cleanup", priority: 11, maxAttempts: 2 },
 ];
 

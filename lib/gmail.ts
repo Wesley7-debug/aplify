@@ -810,7 +810,7 @@ export async function syncGmailActivity(): Promise<GmailSyncSummary> {
                   [now, email],
                 );
                 await run(
-                  "UPDATE leads SET outreach_status = 'bounced', bounced_at = COALESCE(bounced_at, ?), updated_at = ? WHERE email = ?",
+                  "UPDATE leads SET status = 'invalid', email_status = 'invalid', outreach_status = 'bounced', bounced_at = COALESCE(bounced_at, ?), verification_provider = 'delivery_bounce', verification_outcome = 'hard_bounce', updated_at = ? WHERE email = ?",
                   [now, now, email],
                 );
               }
@@ -860,10 +860,13 @@ export async function syncGmailActivity(): Promise<GmailSyncSummary> {
             );
             await run(
               `UPDATE leads
-               SET reply_status = 'replied', reply_classification = ?, reply_at = COALESCE(reply_at, ?),
+               SET status = 'active', email_status = 'valid', confidence = 'high',
+                   verification_provider = 'delivery_reply', verification_outcome = 'recipient_replied',
+                   verified_at = COALESCE(verified_at, ?),
+                   reply_status = 'replied', reply_classification = ?, reply_at = COALESCE(reply_at, ?),
                    outreach_status = 'replied', updated_at = ?
                WHERE email = ?`,
-              [effectiveClassification, now, now, target.email],
+              [now, effectiveClassification, now, now, target.email],
             );
           }
           if (isOptOut) {

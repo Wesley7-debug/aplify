@@ -137,7 +137,7 @@ export async function findEligibleLeadsForCampaign(
      FROM leads l
      LEFT JOIN businesses b ON b.id = l.business_id
      WHERE l.status = 'active'
-       AND l.email_status = 'valid'
+       AND l.email_status IN ('valid', 'unconfirmed')
        AND l.expires_at > ?
        AND COALESCE(l.verification_expires_at, l.expires_at) > ?
        ${campaignWebsiteClause(campaign)}
@@ -161,7 +161,7 @@ export async function countEligibleLeadsForTarget(
      FROM leads l
      LEFT JOIN businesses b ON b.id = l.business_id
      WHERE l.status = 'active'
-       AND l.email_status = 'valid'
+       AND l.email_status IN ('valid', 'unconfirmed')
        AND l.expires_at > ?
        AND COALESCE(l.verification_expires_at, l.expires_at) > ?
        ${campaignWebsiteClause(campaign)}
@@ -274,7 +274,7 @@ export async function generateCampaignMessages(options: {
        FROM leads l
        LEFT JOIN businesses b ON b.id = l.business_id
        WHERE l.status = 'active'
-         AND l.email_status = 'valid'
+         AND l.email_status IN ('valid', 'unconfirmed')
          AND l.expires_at > ?
          AND COALESCE(l.verification_expires_at, l.expires_at) > ?
          ${campaignWebsiteClause(campaign)}

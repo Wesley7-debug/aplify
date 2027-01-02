@@ -10,11 +10,10 @@ import { createClient } from "@libsql/client/web";
  * Default store: local SQLite (Node's built-in `node:sqlite`).
  * Set TURSO_DATABASE_URL (+ TURSO_AUTH_TOKEN) for hosted libSQL.
  *
- * `leads` is the active leads database and contains ONLY businesses + emails
- * that passed website qualification and both verification stages. The
- * `businesses` and `email_verification_queue` tables are temporary staging:
- * they hold discovered candidates and unverified/rejected addresses only and
- * are purged as soon as work is resolved. Legacy V1 business datasets are
+ * `leads` contains website-qualified, source-backed businesses with either
+ * provider/reply-confirmed emails (`valid`) or syntax/MX-passing emails whose
+ * inbox is unconfirmed. `businesses` and `email_verification_queue` are staging
+ * tables and are purged as work is resolved. Legacy V1 business datasets are
  * intentionally discarded, never imported.
  *
  * Every write that must be atomic is sent through `batch()` which runs in a
@@ -701,12 +700,12 @@ async function createSchema(): Promise<void> {
     ["automation_paused", "false"],
     ["daily_send_limit", "15"],
     ["max_daily_send_limit", "50"],
-    ["hourly_send_limit", "5"],
+    ["hourly_send_limit", "2"],
     ["max_emails_per_prospect", "1"],
     ["send_ramp_enabled", "false"],
     ["ramp_current_limit", "15"],
     ["ramp_last_increase_date", ""],
-    ["send_delay_ms", "2000"],
+    ["send_delay_ms", "20000"],
     ["verification_concurrency", "4"],
     ["discovery_max_records", "120"],
     ["discovery_query_budget", "4"],

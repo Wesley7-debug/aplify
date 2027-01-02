@@ -381,9 +381,15 @@ async function processRow(
       const smtpOutcome = smtp?.outcome;
       outcome = smtpOutcome ?? (stage2Result.passed ? "accepted" : "failed");
       emailStatus = statusFromSmtpOutcome(smtpOutcome, stage2Result.passed, stage2Result.retryable);
+      if (!stage2Result.passed && /domain\/mx recheck failed/i.test(stage2Result.reason ?? "")) {
+        emailStatus = "invalid";
+      }
     }
 
-    if (stage2Result.passed) {
+    // Stage 1 already confirmed syntax and MX. Keep the row when Stage 2
+    // cannot prove a mailbox, and reserve `valid` for explicit inbox proof.
+    const sendStatus: "valid" | "unconfirmed" = stage2Result.passed ? "valid" : "unconfirmed";
+    if (stage2Result.passed || emailStatus !== "invalid") {
       // Final qualification checks before inserting into the qualified leads table.
       // Re-check website status because website qualification may have finished
       // while this row was being processed concurrently.
@@ -446,7 +452,7 @@ async function processRow(
       );
       if (score < minScore) {
         await reject(row, 2, stage2Result, "qualification_score_below_threshold", {
-          emailStatus: "valid",
+          emailStatus: sendStatus,
           provider: providerName,
           outcome,
           checkedAt: now2,
@@ -477,7 +483,7 @@ async function processRow(
             isRole ? 1 : 0,
             row.email_domain,
             method,
-            "high",
+            sendStatus === "valid" ? "high" : "medium",
             row.stage1_result,
             summarizeStage(stage2Result),
             business.name,
@@ -491,10 +497,10 @@ async function processRow(
             business.website,
             business.website_status,
             business.website_evidence,
-            "valid",
+            sendStatus,
             score,
             providerName,
-            qualifiedAt,
+            sendStatus === "valid" ? qualifiedAt : null,
             expiresAt,
             qualifiedAt,
             expiresAt,

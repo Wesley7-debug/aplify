@@ -2,6 +2,7 @@ import { getVerificationProviderName } from "@/lib/autonomy";
 
 export type EmailVerificationStatus =
   | "valid"
+  | "unconfirmed"
   | "invalid"
   | "risky"
   | "catch_all"
@@ -41,6 +42,44 @@ function providerStatus(payload: Record<string, unknown>): string {
   const statusPath = (process.env.EMAIL_VERIFICATION_PROVIDER_STATUS_PATH ?? "").trim();
   const fromPath = statusPath ? readStatusPath(payload, statusPath) : "";
   return (fromPath || String(payload.status ?? payload.result ?? payload.state ?? "")).trim().toLowerCase();
+}
+
+function mapEasyEmailApiResult(payload: Record<string, unknown>): ProviderVerificationResult | null {
+  const looksLikeEasyEmailApi =
+    "inbox_exists" in payload || "inbox_check_enabled" in payload || ("valid_mx" in payload && "score" in payload);
+  if (!looksLikeEasyEmailApi) return null;
+
+  const provider = "easyemailapi";
+  const bool = (value: unknown): boolean => value === true || value === "true" || value === 1;
+  const validFormat = bool(payload.valid);
+  const validMx = bool(payload.valid_mx);
+  const disposable = bool(payload.disposable);
+  const catchAll = bool(payload.catch_all);
+  const inboxCheckEnabled = bool(payload.inbox_check_enabled);
+  const inboxExists = bool(payload.inbox_exists);
+
+  let status: EmailVerificationStatus;
+  let outcome: string;
+  const retryable = false;
+
+  if (disposable || !validFormat || !validMx) {
+    status = "invalid";
+    outcome = disposable ? "disposable" : !validFormat ? "invalid_format" : "invalid_mx";
+  } else if (catchAll) {
+    status = "catch_all";
+    outcome = "catch_all";
+  } else if (inboxCheckEnabled) {
+    status = inboxExists ? "valid" : "invalid";
+    outcome = inboxExists ? "inbox_exists" : "inbox_missing";
+  } else {
+    // The free plan validates syntax/MX and returns a score but explicitly
+    // leaves inbox_check_enabled=false. That is useful screening evidence,
+    // but it is not mailbox proof and must not enter automated sending.
+    status = "risky";
+    outcome = "mx_valid_inbox_check_disabled";
+  }
+
+  return { status, provider, outcome, retryable, detail: payload };
 }
 
 export async function runExternalVerificationProvider(
@@ -111,6 +150,9 @@ export async function runExternalVerificationProvider(
         detail: { body: raw.slice(0, 300) },
       };
     }
+    const easyEmailApi = mapEasyEmailApiResult(parsed);
+    if (easyEmailApi) return easyEmailApi;
+
     const rawStatus = providerStatus(parsed);
     const mapped: EmailVerificationStatus =
       ["valid", "deliverable", "ok", "safe"].includes(rawStatus)
